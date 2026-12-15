@@ -1,0 +1,337 @@
+/**
+ * @file pair.c
+ * @brief 无线配对发现、P-256 认证握手、试连和绑定提交/回滚状态机。
+ *
+ * 发现与握手使用公开广播帧（DISCOVER/OFFER/INVITE/PROOF/COMMIT/ACCEPT），
+ * 不携带配置口令；双方通过 P-256 ECDH 共享秘密和有序的 MAC/随机挑战
+ * 摘要派生 ESP-NOW 单播密钥与确认值。握手完成后只在 RAM 中暂存新绑定并
+ * 用临时密钥试连，双方在正常业务代次上完成双向同步后才把绑定写入 NVS；
+ * 30 秒内未完成则恢复试连前的设置。TRIAL/TRIAL_OK 为单播帧，用于最后的
+ * 试连确认和重复确认。
+ */
+#include "internal.h"
+
+/**
+ * @brief 由对端公钥派生 ESP-NOW 密钥和握手确认值。
+ *
+ * 把 32 字节 ECDH 共享秘密、按“发起方 MAC、响应方 MAC、发起方挑战、
+ * 响应方挑战”固定排序的 52 字节输入追加分隔字节 1 做 SHA-256，取前
+ * 16 字节作为 LMK；追加分隔字节 2 做 SHA-256 得到 32 字节 proof。
+ * 角色不同但双方排序一致，因此派生出相同结果。局部缓冲在返回前清零。
+ * @param pub 对端 65 字节非压缩公钥。
+ * @return ECDH 协商成功返回 true。
+ */
+static bool derive(const uint8_t *pub)
+{
+    Pairing *a = &g.pair;
+    uint8_t input[53], hash[32];
+    if (!g.h->shared(pub, input))
+        return false;
+    memcpy(input + 32, a->initiator ? g.mac : a->peer, 6);
+    memcpy(input + 38, a->initiator ? a->peer : g.mac, 6);
+    wr32(input + 44, a->initiator ? a->nonce : a->other);
+    wr32(input + 48, a->initiator ? a->other : a->nonce);
+    input[52] = 1;
+    g.h->digest(input, sizeof input, hash);
+    memcpy(a->lmk, hash, 16);
+    input[52] = 2;
+    g.h->digest(input, sizeof input, a->proof);
+    memset(input, 0, sizeof input);
+    return true;
+}
+
+/**
+ * @brief 安装临时绑定并启动加密试连。
+ *
+ * 只改内存中的 g.nv：置 bound、复制对端 MAC 和 LMK，并强制新链路启用
+ * 加密（即使配置原先关闭）。保存 previous 和 old_enc 供超时回滚，置
+ * provisional=true 和 30 秒提交期限；清空链路状态、seen、试连标志，更新
+ * 本端代次并清队列，然后按临时密钥配置无线。
+ * @return 当前实现总是成功（radio 配置失败会由 configure_radio 置故障）。
+ */
+static bool bind_peer(void)
+{
+    Settings next = g.nv;
+    next.bound = true;
+    // Establish every new link with encryption, even when the previous peers differed.
+    next.cfg.enc = 1;
+    memcpy(next.peer, g.pair.peer, 6);
+    memcpy(next.lmk, g.pair.lmk, 16);
+    g.pair.previous = g.nv;
+    g.pair.old_enc = g.running_enc;
+    g.pair.provisional = true;
+    g.nv = next;
+    g.linked = false;
+    g.guest = false;
+    g.remote_hot = false;
+    g.seen = 0;
+    g.pair.trial = false;
+    g.pair.until = g.now + 30000;
+    g.running_enc = true;
+    purge(true);
+    configure_radio();
+    return true;
+}
+
+/**
+ * @brief 解除当前绑定。
+ *
+ * 先在设置副本中清除 bound/peer/lmk 并持久化；失败时直接返回，内存中的
+ * 绑定保持不变。成功后清空全部配对状态，复位链路状态与 seen，清队列并
+ * 更新代次，按无绑定状态重配无线，最后记录 UNBOUND 事件。
+ */
+void disconnect_peer(void)
+{
+    Settings next = g.nv;
+    next.bound = false;
+    memset(next.peer, 0, 6);
+    memset(next.lmk, 0, 16);
+    if (!persist(&next))
+        return;
+    memset(&g.pair, 0, sizeof g.pair);
+    g.linked = g.guest = g.remote_hot = false;
+    g.seen = 0;
+    purge(true);
+    configure_radio();
+    event(UNBOUND);
+}
+
+/**
+ * @brief 发起一次配对发现。
+ *
+ * 试连临时绑定尚未提交（provisional）时拒绝开始新配对。若上次试连只配置
+ * 了无线但尚未 bind_peer，则先按当前设置恢复无线硬件。随后重置配对上下文：
+ * 记录开始时间、随机奇数挑战、seeking=true，并把最近发送时间设为 500 ms
+ * 前以便下个 tick 立即广播。
+ */
+void pair_start(void)
+{
+    if (g.pair.provisional)
+        return;
+    if (g.pair.trial)
+        configure_radio();
+    g.pair = (Pairing){.since = g.now, .last = g.now - 500, .nonce = g.h->random() | 1, .seeking = true};
+}
+
+/**
+ * @brief 组装并发送当前配对阶段的帧。
+ *
+ * 负载前 14 字节固定为：目标对端 MAC(6)、本端挑战(4)、对端挑战(4)。
+ * OFFER 追加 1 字节本端 seeking 标志（共 15 字节）；INVITE 追加 65 字节
+ * 公钥（共 79 字节）；PROOF 追加公钥和前 10 字节 proof（共 89 字节）；
+ * COMMIT/ACCEPT 分别追加 proof[10..19]/proof[20..29]（各 24 字节）；
+ * TRIAL/TRIAL_OK 只发 14 字节固定部分，由 air() 按类型以单播发送，其余
+ * 握手帧为广播。公钥导出失败时返回 false。
+ * @param k 要发送的配对阶段类型。
+ * @return air() 成功提交无线发送返回 true。
+ */
+static bool send_stage(unsigned k)
+{
+    Pairing *a = &g.pair;
+    uint8_t p[95] = {0};
+    memcpy(p, a->peer, 6);
+    wr32(p + 6, a->nonce);
+    wr32(p + 10, a->other);
+    unsigned n = 14;
+    if (k == OFFER)
+        p[n++] = a->seeking;
+    if (k == INVITE || k == PROOF) {
+        if (!g.h->pubkey(p + n))
+            return false;
+        n += 65;
+    }
+    if (k == TRIAL || k == TRIAL_OK)
+        return air(k, 0, p, n);
+    if (k == PROOF || k == COMMIT || k == ACCEPT) {
+        unsigned off = k == PROOF ? 0 : k == COMMIT ? 10 : 20;
+        memcpy(p + n, a->proof + off, 10);
+        n += 10;
+    }
+    return air(k, 0, p, n);
+}
+
+/**
+ * @brief 处理收到的配对/试连无线帧。
+ *
+ * DISCOVER（4 字节）不要求目标 MAC：没有进行中的阶段且未绑定或正在主动
+ * 寻找时，惰性生成挑战、记录对端并立即回复 OFFER；已绑定且未主动寻找
+ * 的设备忽略。其余帧要求至少 14 字节、目标 MAC 为本机、本端已有挑战，
+ * 且负载中的对端挑战等于本端挑战。
+ *
+ * - OFFER（15 字节）：仅在主动寻找且无阶段时接收，按 MAC 去重后最多保存
+ *   4 个候选及其挑战和 active 标志。
+ * - INVITE（79 字节）：仅在无阶段且未绑定或正在寻找时接收；正在寻找时
+ *   只接受 MAC 小于本机的发起方（低 MAC 优先）。记录对端和挑战，角色设为
+ *   响应方，导出并缓存本端公钥、用邀请公钥派生密钥，进入 PROOF 阶段；
+ *   被动响应者此时才开始计算超时。
+ * - 后续帧必须来自已选对端且挑战一致：PROOF 在 INVITE 阶段验证公钥和
+ *   proof 前 10 字节后进入 COMMIT；COMMIT 在 PROOF/ACCEPT 阶段验证
+ *   proof[10..19]，首次以临时 LMK 配置加密单播对端（远距离档）后进入
+ *   ACCEPT；ACCEPT 在 COMMIT 阶段验证 proof[20..29] 并配置临时无线，
+ *   进入 TRIAL；TRIAL 在 ACCEPT/TRIAL_OK 阶段首次调用 bind_peer()，成功则
+ *   进入 TRIAL_OK（重复帧只刷新时间），失败则留在原阶段；TRIAL_OK 在
+ *   TRIAL 阶段调用 bind_peer()，成功时进入 TRIAL_OK。
+ *
+ * 任一长度、确认值、密钥派生或无线配置失败都直接忽略该帧或停留在原阶段。
+ */
+void pair_rx(const uint8_t *mac, unsigned k, const uint8_t *p, unsigned n)
+{
+    Pairing *a = &g.pair;
+    if (k == DISCOVER) {
+        if (n != 4 || a->stage || (g.nv.bound && !a->seeking))
+            return;
+        if (!a->nonce) {
+            a->nonce = g.h->random() | 1;
+            a->since = g.now;
+        }
+        memcpy(a->peer, mac, 6);
+        a->other = rd32(p);
+        send_stage(OFFER);
+        return;
+    }
+    if (n < 14 || memcmp(p, g.mac, 6) || !a->nonce || rd32(p + 10) != a->nonce)
+        return;
+    uint32_t nonce = rd32(p + 6);
+    if (k == OFFER && n == 15 && a->seeking && !a->stage) {
+        unsigned i = 0;
+        while (i < a->count && memcmp(mac, a->mac[i], 6))
+            i++;
+        if (i >= 4)
+            return;
+        if (i == a->count) {
+            memcpy(a->mac[i], mac, 6);
+            a->count++;
+        }
+        a->active[i] = p[14];
+        a->challenge[i] = nonce;
+        return;
+    }
+    if (k == INVITE && n == 79 && !a->stage) {
+        if (g.nv.bound && !a->seeking)
+            return;
+        if (a->seeking && memcmp(mac, g.mac, 6) > 0)
+            return;
+        memcpy(a->peer, mac, 6);
+        a->other = nonce;
+        a->initiator = false;
+        if (!g.h->pubkey(a->pub) || !derive(p + 14))
+            return;
+        a->stage = PROOF;
+        a->last = g.now - 500;
+        if (!a->seeking)
+            a->since = g.now;
+        return;
+    }
+    if (memcmp(a->peer, mac, 6) || a->other != nonce)
+        return;
+    if (k == PROOF && a->stage == INVITE && n == 89 && derive(p + 14) && !memcmp(p + 79, a->proof, 10)) {
+        a->stage = COMMIT;
+        a->last = g.now - 500;
+    } else if (k == COMMIT && (a->stage == PROOF || a->stage == ACCEPT) && n == 24 &&
+               !memcmp(p + 14, a->proof + 10, 10)) {
+        // Keep the old NVS record until the encrypted link works in both directions.
+        if (!a->trial && !g.h->radio(a->peer, a->lmk, true, 3))
+            return;
+        a->trial = true;
+        a->stage = ACCEPT;
+        a->last = g.now - 500;
+    } else if (k == ACCEPT && a->stage == COMMIT && n == 24 && !memcmp(p + 14, a->proof + 20, 10)) {
+        if (!g.h->radio(a->peer, a->lmk, true, 3))
+            return;
+        a->trial = true;
+        a->stage = TRIAL;
+        a->last = g.now - 500;
+    } else if (k == TRIAL && n == 14 && (a->stage == ACCEPT || a->stage == TRIAL_OK)) {
+        if (a->stage == ACCEPT && !bind_peer())
+            return;
+        a->stage = TRIAL_OK;
+        a->last = g.now - 500;
+    } else if (k == TRIAL_OK && a->stage == TRIAL && n == 14) {
+        if (bind_peer())
+            a->stage = TRIAL_OK;
+    }
+}
+
+/**
+ * @brief 推进配对状态机并周期发送当前阶段帧。
+ *
+ * 没有本地挑战时直接返回。处于 TRIAL_OK（临时绑定已安装到内存）时，若
+ * 链路已连接且代次同步，双方各自尝试 persist(g.nv) 提交绑定：成功则写
+ * BOUND 事件并清空配对状态，失败则把截止时间设为当前时间立即回滚。到达
+ * 30 秒截止时间则恢复 previous 与 old_enc，复位链路/seen 和队列、重配无线、
+ * 写 PAIR_TIMEOUT 并清空状态。发起方进入 TRIAL_OK 后只等待同步，不重复
+ * 发送；响应方每 350 ms 重发 TRIAL_OK，弥补丢失的最终确认。
+ *
+ * 其他阶段满 30 秒时，若已配置临时无线则先恢复原设置；只有主动寻找或
+ * 已进入握手阶段才写 PAIR_TIMEOUT，然后清空状态。发送间隔小于 195 ms
+ * 时直接等待。主动寻找且无阶段、已开始超过 1.4 秒时选择候选：只有一个
+ * 候选且无人主动时选择它；或只有一个主动候选且本机 MAC 小于对端时由
+ * 本机发起；选中后进入 INVITE。最后更新发送时间：有阶段发送该阶段帧，
+ * 仅寻找时广播 4 字节 DISCOVER。
+ *
+ * @return 本 tick 已成功提交一帧无线发送时返回 true。
+ */
+bool pair_tick(void)
+{
+    Pairing *a = &g.pair;
+    if (!a->nonce)
+        return false;
+    if (a->stage == TRIAL_OK) {
+        // Neither the trial nor a lost final acknowledgement overwrites the old
+        // NVS binding. Commit only on a normal two-way generation handshake.
+        if (g.linked && g.synced) {
+            if (persist(&g.nv)) {
+                event(BOUND);
+                memset(a, 0, sizeof *a);
+                return false;
+            }
+            a->until = g.now;
+        }
+        if (due(a->until)) {
+            g.nv = a->previous;
+            g.running_enc = a->old_enc;
+            g.seen = 0;
+            g.linked = false;
+            g.remote_hot = false;
+            purge(true);
+            configure_radio();
+            event(PAIR_TIMEOUT);
+            memset(a, 0, sizeof *a);
+            return false;
+        }
+        if (a->initiator || age(a->last) < 350)
+            return false;
+    } else if (age(a->since) >= 30000) {
+        if (a->trial)
+            configure_radio();
+        if (a->seeking || a->stage)
+            event(PAIR_TIMEOUT);
+        memset(a, 0, sizeof *a);
+        return false;
+    }
+    if (age(a->last) < 195)
+        return false;
+    if (!a->stage && a->seeking && age(a->since) >= 1400 && a->count) {
+        unsigned total = 0, index = 0;
+        for (unsigned i = 0; i < a->count; i++)
+            if (a->active[i]) {
+                index = i;
+                total++;
+            }
+        if ((total == 0 && a->count == 1) || (total == 1 && memcmp(g.mac, a->mac[index], 6) < 0)) {
+            memcpy(a->peer, a->mac[index], 6);
+            a->other = a->challenge[index];
+            a->initiator = true;
+            a->stage = INVITE;
+        }
+    }
+    a->last = g.now;
+    if (a->stage)
+        return send_stage(a->stage);
+    if (a->seeking) {
+        uint8_t p[4];
+        wr32(p, a->nonce);
+        return air(DISCOVER, 0, p, 4);
+    }
+    return false;
+}

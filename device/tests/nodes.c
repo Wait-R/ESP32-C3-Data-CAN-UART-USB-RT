@@ -1,0 +1,571 @@
+#include "internal.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <assert.h>
+
+typedef struct {
+    Node node;
+    unsigned n, port, count;
+    uint8_t data[65536], nv[2][256], air[C3_MTU];
+    unsigned nv_len[2], size;
+    uint8_t rgb[3];
+    C3Can can;
+    bool reboot, bound, enc;
+    uint8_t peer[6], key[16];
+} Sim;
+static Sim bank[3];
+static unsigned current, online = 2, drop_kind, blackhole;
+static uint32_t now;
+static bool disconnected;
+#define me bank[current]
+#define A bank[0]
+#define B bank[1]
+static void pick(unsigned i)
+{
+    me.node = g;
+    current = i;
+    g = me.node;
+}
+static bool load(unsigned k, void *p, size_t n)
+{
+    if (me.nv_len[k] != n)
+        return false;
+    memcpy(p, me.nv[k], n);
+    return true;
+}
+static bool save(unsigned k, const void *p, size_t n)
+{
+    assert(n < 256);
+    memcpy(me.nv[k], p, n);
+    me.nv_len[k] = n;
+    return true;
+}
+static bool apply(const C3Config *c)
+{
+    return c->led <= 100;
+}
+static bool radio(const uint8_t *p, const uint8_t *l, bool e, unsigned r)
+{
+    me.bound = p != NULL;
+    me.enc = e;
+    if (p)
+        memcpy(me.peer, p, 6);
+    if (e)
+        memcpy(me.key, l, 16);
+    return r <= 3;
+}
+static bool send_air(const uint8_t *p, size_t n, bool broadcast)
+{
+    (void)broadcast;
+    assert(!me.size && n <= C3_MTU);
+    me.size = n;
+    memcpy(me.air, p, n);
+    return true;
+}
+static size_t wire(unsigned port, const uint8_t *p, size_t n)
+{
+    if (n > 93)
+        n = 93;
+    assert(me.n + n <= sizeof me.data);
+    memcpy(me.data + me.n, p, n);
+    me.n += n;
+    me.port = port;
+    return n;
+}
+static bool bus(const C3Can *f)
+{
+    me.can = *f;
+    me.count++;
+    return true;
+}
+static void flush(void)
+{
+}
+static void color(uint8_t r, uint8_t v, uint8_t b)
+{
+    me.rgb[0] = r;
+    me.rgb[1] = v;
+    me.rgb[2] = b;
+}
+static uint32_t rng(void)
+{
+    static uint32_t i = 134;
+    return (i += 7);
+}
+static void restart(void)
+{
+    me.reboot = true;
+}
+// Deterministic HAL for protocol tests. Cryptography is provided only by the real board.
+static void digest(const uint8_t *b, size_t n, uint8_t out[32])
+{
+    uint32_t v = checksum(b, n);
+    for (int i = 0; i < 8; i++)
+        wr32(out + i * 4, v + i);
+}
+static bool pub(uint8_t p[65])
+{
+    memset(p, 3, 65);
+    return true;
+}
+static bool secret(const uint8_t p[65], uint8_t s[32])
+{
+    memcpy(s, p, 32);
+    return true;
+}
+static const C3Hal hal = {load,  save,  apply, radio,   send_air, wire, bus,
+                          flush, color, rng,   restart, digest,   pub,  secret};
+static void boot(unsigned i)
+{
+    pick(i);
+    const uint8_t mac[] = {2, 1, 2, 3, 4, (uint8_t)i};
+    me.size = me.n = me.count = 0;
+    c3_init(&hal, mac, now);
+}
+static void run(unsigned ms)
+{
+    while (ms--) {
+        now++;
+        for (unsigned i = 0; i < online; i++) {
+            pick(i);
+            c3_tick(now);
+            if (!me.size)
+                continue;
+            uint8_t mac[6];
+            memcpy(mac, g.mac, 6);
+            bool drop = disconnected || drop_kind == me.air[3] || blackhole == me.air[3];
+            if (drop_kind == me.air[3])
+                drop_kind = 0;
+            c3_sent(!disconnected, now);
+            if (!drop)
+                for (unsigned j = 0; j < online; j++)
+                    if (i != j) {
+                        pick(j);
+                        if (bank[i].air[3] < DISCOVER &&
+                            (!me.bound || !bank[i].bound || memcmp(mac, me.peer, 6) ||
+                             memcmp(g.mac, bank[i].peer, 6) || me.enc != bank[i].enc ||
+                             (me.enc && memcmp(me.key, bank[i].key, 16))))
+                            continue;
+                        c3_receive(mac, bank[i].air, bank[i].size, -53, now);
+                    }
+            bank[i].size = 0;
+        }
+    }
+    pick(0);
+    A.node = g;
+}
+static const uint8_t key[] = {0x1b, 0xf2, 0x65, 0x96, 0xe7, 0x04, 0x21, 0x3a,
+                              0xb8, 0x09, 0x17, 0xc5, 0x30, 0xdf, 0x77, 0x94};
+static uint8_t host[1042];
+static void cmd(unsigned op, const void *data, unsigned n, unsigned code)
+{
+    pick(0);
+    A.n = 0;
+    unsigned len = frame(host, op, 35, data, n);
+    for (unsigned i = 0; i < len; i++)
+        c3_input(C3_USB, host + i, 1, now);
+    run(160);
+    if (A.n < 19 || A.data[9] != (op | 128) || A.data[14] != code)
+        fprintf(stderr, "op %u, n=%u code %u expected %u, t=%u\n", op, A.n, A.data[14], code, now);
+    assert(A.n >= 19 && A.data[9] == (op | 128) && A.data[14] == code);
+    assert(rd32(A.data + A.n - 4) == checksum(A.data + 8, A.n - 12));
+}
+static void input(unsigned i, const char *s)
+{
+    pick(i);
+    c3_input(C3_UART, (const uint8_t *)s, strlen(s), now);
+}
+static void enter(void)
+{
+    cmd(ENTER, key, 16, 0);
+    run(400);
+    assert(g.host);
+}
+static void leave(void)
+{
+    cmd(LEAVE, NULL, 0, 0);
+    run(500);
+    A.n = B.n = 0;
+    assert(!g.host);
+}
+static void join(void)
+{
+    boot(0);
+    boot(1);
+    pick(0);
+    c3_key(false, 100, now);
+    run(3600);
+    assert(g.nv.bound && B.node.nv.bound && g.synced && B.node.synced);
+    assert(!memcmp(g.nv.lmk, B.node.nv.lmk, 16));
+    assert(cfg_now.baud == 115200 && cfg_now.resistor == 15000);
+}
+static void traffic(void)
+{
+    boot(0);
+    boot(1);
+    run(900);
+    drop_kind = ACK;
+    input(0, "hello");
+    input(1, "abc");
+    run(100);
+    assert(A.n == 3 && B.n == 5 && !memcmp(B.data, "hello", 5) && !memcmp(A.data, "abc", 3));
+    run(180);
+    assert(g.stats.retries + B.node.stats.retries > 0);
+    A.n = B.n = 0;
+    const uint8_t raw[] = {0xc3, 0x7a, 0x4c, 0xc3, 0x7a, 0x4c, 0x32, 0x55, 0xc3};
+    c3_input(C3_UART, raw, sizeof raw, now);
+    run(200);
+    assert(B.n == sizeof raw && !memcmp(B.data, raw, sizeof raw));
+    B.n = 0;
+    disconnected = true;
+    run(2000);
+    input(0, "A");
+    run(61001);
+    input(0, "B");
+    disconnected = false;
+    run(1000);
+    assert(B.n == 2 && !memcmp(B.data, "AB", 2));
+    disconnected = true;
+    run(2100);
+    for (unsigned i = 0; i < UP + 2; i++) {
+        uint8_t x[PAYLOAD];
+        memset(x, i, sizeof x);
+        c3_input(C3_UART, x, sizeof x, now);
+    }
+    assert(g.count == UP && g.stats.drops == 1800 && g.up[g.first].data[0] == 2);
+    B.n = 0;
+    input(1, "must discard");
+    enter();
+    leave();
+    input(0, "before sync");
+    input(1, "more stale");
+    disconnected = false;
+    run(1000);
+    assert(A.n == 0 && B.n == 0 && g.count == 0 && B.node.count == 0);
+    input(0, "new");
+    run(80);
+    assert(B.n == 3);
+    // Rejoin within the prefix timeout. Neither queue contains a whole block.
+    disconnected = true;
+    run(2000);
+    enter();
+    leave();
+    input(0, "\xc3");
+    g.last_heart = now - 1000;
+    disconnected = false;
+    run(700);
+    assert(!B.n);
+    // A final prefix received while hardware settings are being switched
+    // must not be released as a business byte once the switch completes.
+    enter();
+    leave_config();
+    run(90);
+    assert(g.delayed);
+    input(0, "\xc3");
+    run(750);
+    assert(!B.n);
+    puts("PASS pairing, restart, bidirectional, lost ACK, prefix, reliable TTL, overflow and offline "
+         "purge");
+}
+static void config(void)
+{
+    enter();
+    assert(B.node.guest);
+    cmd(READ, NULL, 0, 0);
+    assert(A.n == 19 + 2 * SNAP);
+    uint8_t values[CFG * 2];
+    memcpy(values, A.data + 15, CFG);
+    memcpy(values + CFG, A.data + 15 + SNAP, CFG);
+    wr32(values + 40, 921600);
+    wr32(values + 40 + CFG, 57600);
+    cmd(APPLY, values, sizeof values, 0);
+    assert(cfg_now.baud == 921600 && B.node.nv.cfg.baud == 57600);
+    cmd(PASSWORD, "abc", 3, 0);
+    cmd(START, "\1", 1, 0);
+    run(500);
+    cmd(TEST, NULL, 0, 0);
+    assert(rd32(A.data + 23) > 0);
+    cmd(STOP, NULL, 0, 0);
+    leave();
+    cmd(ENTER, key, 16, 2);
+    assert(!g.host && !B.n);
+    uint8_t pass[19];
+    memcpy(pass, key, 16);
+    memcpy(pass + 16, "abc", 3);
+    cmd(ENTER, pass, 19, 0);
+    cmd(PASSWORD, NULL, 0, 0);
+    run(40000);
+    cmd(PING, NULL, 0, 0);
+    run(30000);
+    assert(g.host && B.node.guest);
+    run(31000);
+    assert(!g.host && !B.node.guest);
+    puts("PASS two-end apply, password, test probe, heartbeat and idle timeout");
+}
+static void heat(void)
+{
+    A.n = B.n = 0;
+    c3_temperature(1320, now);
+    assert(g.temp == 250);
+    c3_temperature(3300, now);
+    assert(g.sensor == OPEN_NTC && g.stats.peak == 250);
+    c3_temperature(0, now);
+    assert(g.sensor == SHORT_NTC && g.stats.peak == 250);
+    disconnected = true;
+    run(2100);
+    input(1, "drop me");
+    pick(0);
+    c3_temperature(180, now);
+    assert(g.hot && c3_paused());
+    enter();
+    leave();
+    assert(c3_paused());
+    c3_temperature(1320, now);
+    run(4999);
+    c3_temperature(1320, now);
+    assert(g.hot);
+    run(1);
+    c3_temperature(1320, now);
+    assert(!g.hot);
+    disconnected = false;
+    run(1000);
+    assert(!A.n && !B.n);
+    enter();
+    c3_temperature(170, now);
+    c3_temperature(1320, now);
+    run(5200);
+    c3_temperature(1320, now);
+    assert(g.host && !g.hot && c3_paused());
+    leave();
+    puts("PASS NTC, hot stop, 5 s cool-down, offline purge and overlapping pauses");
+}
+static void packet_uart(bool seven_bits)
+{
+    // Prefix lookahead repeatedly hands one byte back to the stream. Split the last
+    // prefix at an arbitrary boundary and force short writes in the USB simulator.
+    uint8_t raw[2 * PAYLOAD + 47];
+    memset(raw, seven_bits ? 0x4c : 0xc3, sizeof raw);
+    const uint32_t drops = g.stats.drops;
+    const uint32_t before = g.tx;
+    A.n = 0;
+    cfg_now.packet = 1;
+    g.uart7 = seven_bits;
+    c3_input(C3_UART, raw, 301, now);
+    run(1);
+    for (unsigned off = 301; off < sizeof raw;) {
+        unsigned chunk = (off % 53) + 1;
+        if (chunk > sizeof raw - off)
+            chunk = sizeof raw - off;
+        c3_input(C3_UART, raw + off, chunk, now);
+        off += chunk;
+    }
+    run(125);
+    assert(g.stats.drops == drops && g.tx - before == sizeof raw);
+    assert(A.port == C3_USB);
+    unsigned consumed = 0;
+    for (unsigned off = 0; off < A.n;) {
+        const uint8_t *p = A.data + off;
+        assert(A.n - off >= 18 && p[9] == BYTES);
+        unsigned len = rd16(p + 12);
+        assert(len && len <= PAYLOAD && len + 18 <= A.n - off && len <= sizeof raw - consumed);
+        assert(rd32(p + 14 + len) == checksum(p + 8, len + 6));
+        assert(!memcmp(p + 14, raw + consumed, len));
+        consumed += len;
+        off += len + 18;
+    }
+    assert(consumed == sizeof raw);
+    cfg_now.packet = 0;
+    g.uart7 = false;
+}
+
+static void paths(void)
+{
+    C3Can f = {.id = 0x18eff3aa, .ext = 1, .dlc = 8, .data = {1, 2, 3, 4, 5, 6, 7, 8}};
+    cfg_now.mode = 2;
+    pick(1);
+    cfg_now.mode = 2;
+    run(750);
+    for (int i = 0; i < 100; i++) {
+        c3_can(&f, now);
+        run(10);
+    }
+    assert(B.count == 100 && B.can.id == f.id && !memcmp(B.can.data, f.data, 8));
+    pick(1);
+    cfg_now.listen = 1;
+    pick(0);
+    c3_can(&f, now);
+    run(10);
+    assert(B.count == 100);
+    cfg_now.mode = 3;
+    cfg_now.usb_end = 1;
+    pick(1);
+    cfg_now.mode = 3;
+    cfg_now.usb_end = 0;
+    run(800);
+    c3_input(C3_USB, (uint8_t *)"usb", 3, now);
+    run(40);
+    assert(B.n == 3 && B.port == C3_UART);
+    B.n = 0;
+    cfg_now.mode = 4;
+    pick(1);
+    cfg_now.mode = 4;
+    cfg_now.listen = 0;
+    run(800);
+    pick(1);
+    f.rtr = 1;
+    c3_can(&f, now);
+    run(40);
+    assert(A.port == C3_USB && A.n == 24 && A.data[14] == 3 && A.data[15] == 8 &&
+           rd32(A.data + 16) == f.id);
+    c3_input(C3_USB, A.data, A.n, now);
+    run(40);
+    assert(B.count == 101 && B.can.rtr);
+    A.n = 0;
+    cfg_now.mode = 5;
+    input(0, "usb");
+    run(10);
+    assert(A.port == C3_USB && A.n == 3);
+    packet_uart(false);
+    packet_uart(true);
+    puts("PASS M05 USB packet stream, split 8-bit/7-bit UART prefixes and partial writes");
+    A.n = 0;
+    cfg_now.mode = 6;
+    c3_can(&f, now);
+    run(10);
+    assert(A.n == 24 && A.data[9] == CAN_FRAME);
+    A.n = 0;
+    cfg_now.mode = 7;
+    input(0, "self");
+    run(10);
+    assert(A.port == C3_UART && A.n == 4);
+    A.n = 0;
+    uint8_t repeated[810];
+    memset(repeated, 0xc3, sizeof repeated);
+    c3_input(C3_UART, repeated, sizeof repeated, now);
+    run(120);
+    assert(A.n == sizeof repeated && !memcmp(A.data, repeated, sizeof repeated));
+    g.uart7 = true;
+    A.n = 0;
+    unsigned len = frame(host, ENTER, 1, key, sizeof key);
+    for (unsigned i = 0; i < len; i++) {
+        uint8_t two[] = {64 + (host[i] >> 4), 80 + (host[i] & 15)};
+        c3_input(C3_UART, two, 2, now);
+    }
+    run(10);
+    assert(g.host && A.n == 38);
+    puts("PASS M01-M07, 100 CAN frames, listen-only, RTR, USB encapsulation, UART 7-bit");
+}
+static void failure(void)
+{
+    boot(0);
+    boot(1);
+    run(1000);
+    Settings old = g.nv;
+    blackhole = TRIAL_OK;
+    pair_start();
+    pick(1);
+    pair_start();
+    run(36000);
+    blackhole = 0;
+    assert(!g.pair.seeking && !g.pair.trial && !B.node.pair.trial);
+    assert(!memcmp(&g.nv, &old, sizeof old) && !memcmp(g.nv.lmk, B.node.nv.lmk, 16));
+    assert(g.synced && B.node.synced);
+    cfg_now.reliable = 0;
+    disconnected = true;
+    input(0, "stale");
+    run(250);
+    assert(!g.count);
+    disconnected = false;
+    run(500);
+    assert(!B.n);
+    puts("PASS association timeout rolls back, realtime drops stale data");
+}
+static void choices(void)
+{
+    memset(bank, 0, sizeof bank);
+    memset(&g, 0, sizeof g);
+    online = 3;
+    boot(0);
+    boot(1);
+    boot(2);
+    pick(0);
+    pair_start();
+    run(2700);
+    assert(!g.nv.bound);
+    pick(1);
+    pair_start();
+    run(4000);
+    assert(g.nv.bound && B.node.nv.bound && !bank[2].node.nv.bound);
+    c3_key(true, 5500, now);
+    assert(g.nv.bound);
+    c3_key(false, 5100, now);
+    assert(!g.nv.bound && !A.reboot);
+    c3_key(false, 10500, now);
+    run(200);
+    assert(A.reboot);
+    puts("PASS multi-candidate confirmation, release-only key, unpair and factory reset");
+}
+// Test-only serial adapter. A is connected by USB, B by UART1. Each request
+// advances virtual time and returns the bytes that came out of each port.
+static int pipe_session(void)
+{
+    join();
+    char line[4100];
+    while (fgets(line, sizeof line, stdin)) {
+        unsigned side = line[0] == 'B';
+        unsigned len = 0, byte = 0;
+        for (const char *p = line + 1; len < sizeof host && sscanf(p, "%2x", &byte) == 1; p += 2)
+            host[len++] = byte;
+        A.n = B.n = 0;
+        pick(side);
+        for (unsigned i = 0; i < len; i++)
+            c3_input(side ? C3_UART : C3_USB, host + i, 1, now);
+        run(720);
+        for (unsigned i = 0; i < 2; i++) {
+            for (unsigned j = 0; j < bank[i].n; j++)
+                printf("%02x", bank[i].data[j]);
+            putchar(i == 0 ? ' ' : '\n');
+        }
+        fflush(stdout);
+    }
+    return 0;
+}
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "--pipe"))
+        return pipe_session();
+    if (argc == 2) {
+        online = 1;
+        boot(0);
+        unsigned len = 0, v;
+        const char *p = argv[1];
+        while (len < sizeof host && sscanf(p, "%2x", &v) == 1) {
+            host[len++] = v;
+            p += 2;
+        }
+        if (host[0] == 0x4c)
+            g.uart7 = true;
+        c3_input(g.uart7 ? C3_UART : C3_USB, host, len, 1);
+        run(10);
+        for (unsigned i = 0; i < A.n; i++)
+            printf("%02x", A.data[i]);
+        if (g.uart7)
+            return 0;
+        A.n = 0;
+        cmd(READ, NULL, 0, 0);
+        puts("");
+        for (unsigned i = 0; i < A.n; i++)
+            printf("%02x", A.data[i]);
+        return 0;
+    }
+    printf("Core RAM: %zu bytes\n", sizeof(Node));
+    fflush(stdout);
+    join();
+    traffic();
+    config();
+    heat();
+    paths();
+    failure();
+    choices();
+    return 0;
+}

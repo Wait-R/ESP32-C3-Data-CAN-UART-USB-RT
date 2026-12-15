@@ -1,0 +1,445 @@
+import { reactive, ref } from 'vue'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import {
+  op,
+  concat,
+  gate,
+  encode,
+  Decoder,
+  utf,
+  pack,
+  packCan,
+  unpackCan,
+  snapshot,
+  testStats,
+  uart7,
+  Uart7Decoder,
+} from './codec'
+import type { Port, Session, SerialOptions, Config, CanFrame, Test } from './types'
+import { simulate, releaseSim, simDestination } from './sim'
+export * from './types'
+
+const sims = ['SIM-A', 'SIM-B'].map((path) => ({ path, product: 'C3Link 模拟器' }))
+export const ports = ref<Port[]>(sims)
+export const sessions = reactive<Session[]>([])
+type Handler = (s: Session, dir: 'rx' | 'tx', bytes: Uint8Array, frame?: CanFrame) => void
+const handlers = new Set<Handler>()
+export function subscribe(fn: Handler) {
+  handlers.add(fn)
+  return () => {
+    handlers.delete(fn)
+  }
+}
+function emit(s: Session, dir: 'rx' | 'tx', bytes: Uint8Array, frame?: CanFrame) {
+  s[dir] += bytes.length
+  for (const fn of handlers) fn(s, dir, bytes, frame)
+}
+function log(s: Session, text: string) {
+  s.events.unshift({ time: Date.now(), text })
+  if (s.events.length > 150) s.events.pop()
+}
+type Pending = { id: number; k: number; done: (b: Uint8Array) => void; fail: (e: Error) => void }
+class Channel {
+  decoder = new Decoder()
+  id = 0
+  pending?: Pending
+  line = new Uart7Decoder()
+  tail: Promise<unknown> = Promise.resolve()
+  last = 0
+  confirmed = 0
+  port?: Port
+  busy = 0
+  closed = false
+  seven = false
+  serial<T>(fn: () => Promise<T>) {
+    ++this.busy
+    const p = this.tail.then(fn, fn).finally(() => {
+      --this.busy
+    })
+    this.tail = p.then(
+      () => {},
+      () => {},
+    )
+    return p
+  }
+}
+const channels = new WeakMap<Session, Channel>()
+function channel(s: Session) {
+  const ch = channels.get(s)
+  if (!ch || ch.closed) throw Error('端口已关闭')
+  return ch
+}
+const canMode = (c: Config | null) => c?.mode === 6 || (c?.mode === 4 && c.usbEnd)
+const packet = (s: Session) =>
+  s.status?.viaUSB &&
+  (canMode(s.config) ||
+    (s.config?.usb === 'packet' &&
+      ((s.config.mode === 3 && s.config.usbEnd) || s.config.mode === 5 || s.config.mode === 7)))
+
+function receive(s: Session, data: Uint8Array) {
+  const ch = channel(s)
+  if (s.mode === 'data' && !ch.pending && !packet(s)) return emit(s, 'rx', data)
+  if (ch.seven) data = ch.line.feed(data)
+  ch.decoder.feed(data, (k, id, b) => {
+    const p = ch.pending
+    if (p && k === (p.k | 128) && p.id === id) {
+      if (b[0] === 0) {
+        ch.confirmed = Date.now()
+        p.done(b.slice(1))
+      } else
+        p.fail(
+          Error(
+            [
+              '',
+              '请求参数无效',
+              '配置密码错误',
+              '请重新进入配置',
+              '对端未确认，本端未修改',
+              '写入存储失败',
+              '设备忙，请稍后再试',
+              '对端已保存，本端保存失败',
+              '对端保存失败，本端未修改',
+              '两端配置不匹配',
+            ][b[0]] || '设备拒绝命令',
+          ),
+        )
+    } else if (s.mode === 'data' && !p) {
+      try {
+        if (k === op.bytes) emit(s, 'rx', b)
+        if (k === op.can) emit(s, 'rx', b, unpackCan(b))
+      } catch {
+        log(s, 'CAN 帧格式错误')
+      }
+    }
+  })
+}
+const write = (s: Session, b: Uint8Array) =>
+  invoke<void>('serial_write', { path: s.path, data: Array.from(b) })
+async function request(
+  s: Session,
+  k: number,
+  data: Uint8Array = new Uint8Array(),
+  password?: string,
+): Promise<Uint8Array> {
+  const ch = channel(s)
+  if (s.state !== 'open') throw Error('设备未连接')
+  if (k !== op.enter && s.mode === 'data') throw Error('请先进入配置模式')
+  if (!s.sim && k !== op.enter && Date.now() - ch.confirmed > 55000) {
+    s.mode = 'data'
+    throw Error('配置会话已失去应答，已取消自动查询。请重新进入配置')
+  }
+  if (s.mode === 'test' && ![op.stop, op.test, op.leave].includes(k)) throw Error('请先停止无线测试')
+  ch.last = Date.now()
+  if (s.sim) {
+    simulate(s, k, data, password)
+    return new Uint8Array()
+  }
+  const id = (ch.id = (ch.id % 65535) + 1)
+  let frame = encode(k, id, data)
+  if (ch.seven) frame = uart7(frame)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await new Promise<Uint8Array>((done, fail) => {
+      timer = setTimeout(
+        () =>
+          fail(
+            Error(
+              k === op.apply
+                ? '保存应答超时，两端结果未知，请重新读取'
+                : '设备应答超时，请检查接口和参数',
+            ),
+          ),
+        2600,
+      )
+      ch.pending = { k, id, done, fail }
+      void write(s, frame).catch(fail)
+    })
+  } finally {
+    clearTimeout(timer)
+    ch.pending = undefined
+  }
+}
+async function read(s: Session) {
+  const b = await request(s, op.read)
+  if (!s.sim) {
+    const local = snapshot(b)
+    const peer = b.length >= 280 ? snapshot(b.slice(140)) : null
+    s.config = local.config
+    s.status = local.status
+    s.peer = peer?.config || null
+    s.remote = peer?.status || null
+  }
+}
+export function enter(s: Session, password = '') {
+  return channel(s).serial(async () => {
+    const p = utf.encode(password)
+    if (p.length > 32) throw Error('密码最多 32 字节')
+    const ch = channel(s)
+    ch.decoder = new Decoder()
+    ch.line = new Uart7Decoder()
+    await request(s, op.enter, concat(gate, p), password)
+    s.mode = 'config'
+    log(s, '进入配置，业务暂停')
+    await read(s)
+  })
+}
+export function query(s: Session) {
+  return channel(s).serial(() => read(s))
+}
+export function leave(s: Session) {
+  return channel(s).serial(async () => {
+    if (s.mode === 'data') return
+    await request(s, op.leave)
+    await new Promise((r) => setTimeout(r, 160))
+    s.mode = 'data'
+    log(s, '退出配置')
+    if (
+      !s.sim &&
+      !s.status?.viaUSB &&
+      s.config &&
+      (['baud', 'stop', 'parity', 'bits'] as const).some((k) => s.options[k] !== s.config![k])
+    ) {
+      const { baud, stop, parity, bits } = s.config
+      const ch = channel(s)
+      await invoke('serial_close', { path: s.path })
+      s.options = { baud, stop, parity, bits }
+      ch.seven = bits === 7
+      s.state = 'connecting'
+      try {
+        await attach(s)
+        localStorage.setItem('c3.serial.' + s.path, JSON.stringify(s.options))
+        log(s, 'UART1 已按新参数重新打开')
+      } catch (e) {
+        s.state = 'lost'
+        throw Error('设备配置已保存，按新参数重开串口失败 ' + String(e))
+      }
+    }
+  })
+}
+export function apply(s: Session, local: Config, peer?: Config) {
+  return channel(s).serial(async () => {
+    if (
+      peer &&
+      ((local.mode !== peer.mode && Math.min(local.mode, peer.mode) <= 4) ||
+        ([3, 4].includes(local.mode) && local.usbEnd === peer.usbEnd) ||
+        local.enc !== peer.enc)
+    )
+      throw Error('请检查两端路径、USB 方向和加密开关是否匹配')
+    await request(s, op.apply, peer ? concat(pack(local), pack(peer)) : pack(local))
+    log(s, peer ? '本端、对端均已保存' : '本端已保存，未修改对端')
+    try {
+      await read(s)
+    } catch {
+      throw Error((peer ? '两端' : '本端') + '已保存，回读失败')
+    }
+  })
+}
+function update(s: Session, k: number, b?: Uint8Array, password?: string) {
+  return channel(s).serial(async () => {
+    await request(s, k, b, password)
+    await read(s)
+  })
+}
+export const pair = (s: Session) => update(s, op.pair)
+export const unpair = (s: Session) => update(s, op.unpair)
+export const clearStats = (s: Session) => update(s, op.clear)
+export function setPassword(s: Session, password: string) {
+  const b = utf.encode(password)
+  if (b.length > 32) throw Error('密码最多 32 字节')
+  return update(s, op.password, b, password)
+}
+export const reset = (s: Session, factory: boolean) =>
+  channel(s).serial(async () => {
+    await request(s, op.reset, Uint8Array.of(+factory))
+    s.mode = 'data'
+    s.config = s.peer = null
+    s.status = s.remote = null
+    s.test = null
+  })
+export const ledTest = (s: Session, r: number, g: number, b: number) =>
+  channel(s).serial(async () => {
+    await request(s, op.led, Uint8Array.of(r, g, b))
+  })
+async function testRead(s: Session) {
+  const data = await request(s, op.test)
+  if (!s.sim) s.test = testStats(data)
+}
+export function startTest(s: Session, kind: Test['kind']) {
+  return channel(s).serial(async () => {
+    await request(s, op.start, Uint8Array.of(kind === 'range' ? 1 : 2))
+    s.mode = 'test'
+    s.test = {
+      kind,
+      tx: 0,
+      rx: 0,
+      rssi: 0,
+      retries: 0,
+      lost: 0,
+      disconnects: 0,
+      rtt: 0,
+      maxRtt: 0,
+      elapsed: 0,
+      rate: 0,
+      reconnect: 0,
+    }
+    await testRead(s)
+  })
+}
+export function stopTest(s: Session) {
+  return channel(s).serial(async () => {
+    await request(s, op.stop)
+    s.mode = 'config'
+    await read(s)
+  })
+}
+function transfer(s: Session, bytes: Uint8Array, f?: CanFrame) {
+  return channel(s).serial(async () => {
+    if (s.mode !== 'data' || s.state !== 'open') throw Error('当前无法发送业务数据')
+    if (!f && canMode(s.config)) throw Error('请使用 CAN 助手')
+    if (
+      f &&
+      ((!s.sim && !s.status?.viaUSB) ||
+        !canMode(s.config) ||
+        (s.config?.mode === 6 ? s.config.listen : s.peer?.listen !== false))
+    )
+      throw Error('请从已配置的 USB 转 CAN 端口发送，并检查只监听开关')
+    if (s.sim) {
+      const dest = simDestination(s, sessions, bytes.length)
+      emit(s, 'tx', bytes, f)
+      emit(dest, 'rx', bytes, f)
+    } else {
+      if (f) await write(s, encode(op.can, 0, bytes))
+      else if (packet(s)) {
+        for (let i = 0; i < bytes.length; i += 900)
+          await write(s, encode(op.bytes, 0, bytes.slice(i, i + 900)))
+      } else await write(s, bytes)
+      emit(s, 'tx', bytes, f)
+    }
+  })
+}
+export const send = (s: Session, data: Uint8Array) => transfer(s, data)
+export const sendCan = (s: Session, f: CanFrame) => transfer(s, packCan(f), f)
+
+async function attach(s: Session) {
+  const ch = channel(s)
+  if (!s.sim) await invoke('serial_open', { path: s.path, ...s.options })
+  if (ch.closed) {
+    if (!s.sim) await invoke('serial_close', { path: s.path })
+    return
+  }
+  ch.decoder = new Decoder()
+  ch.line = new Uart7Decoder()
+  s.state = 'open'
+  log(s, '端口已打开')
+}
+export async function open(path: string, options: Partial<SerialOptions> = {}): Promise<Session> {
+  if (!path || sessions.some((s) => s.path === path)) throw Error('端口无效或已打开')
+  const sim = sims.some((p) => p.path === path)
+  const opts: SerialOptions = { baud: 115200, bits: 8, stop: 1, parity: 'none', ...options }
+  const s: Session = reactive({
+    path,
+    label: path,
+    state: 'connecting',
+    mode: 'data',
+    sim,
+    options: opts,
+    config: null,
+    peer: null,
+    status: null,
+    remote: null,
+    tx: 0,
+    rx: 0,
+    events: [],
+    test: null,
+  } as Session)
+  const ch = new Channel()
+  ch.port = ports.value.find((p) => p.path === path)
+  ch.seven = opts.bits === 7 && ch.port?.vid !== 0x303a
+  channels.set(s, ch)
+  sessions.push(s)
+  try {
+    await attach(s)
+    return s
+  } catch (e) {
+    if (sessions.includes(s)) sessions.splice(sessions.indexOf(s), 1)
+    throw e
+  }
+}
+export async function close(s: Session) {
+  const ch = channel(s)
+  if (s.state === 'open') {
+    if (s.mode !== 'data' || ch.busy) await leave(s).catch(() => {})
+    if (s.sim) releaseSim(s)
+    else await invoke('serial_close', { path: s.path }).catch(() => {})
+  }
+  ch.closed = true
+  if (sessions.includes(s)) sessions.splice(sessions.indexOf(s), 1)
+}
+let scanning = false
+export async function refresh() {
+  if (scanning || !isTauri()) return
+  scanning = true
+  try {
+    const list = await invoke<Port[]>('serial_list')
+    ports.value = [...list, ...sims]
+    for (const s of sessions) {
+      if (s.state !== 'lost' || s.sim) continue
+      const p = channel(s).port
+      if (
+        !p?.serial ||
+        list.filter((d) => d.serial === p.serial && p.vid === d.vid && p.pid === d.pid).length !== 1 ||
+        !list.some(
+          (d) => d.path === s.path && d.serial === p.serial && p.vid === d.vid && p.pid === d.pid,
+        )
+      )
+        continue
+      s.state = 'connecting'
+      try {
+        await attach(s)
+      } catch {
+        s.state = 'lost'
+      }
+    }
+  } finally {
+    scanning = false
+  }
+}
+let initialized = false
+export async function init() {
+  if (initialized) return
+  initialized = true
+  if (isTauri()) {
+    await listen<{ path: string; data: number[] }>('serial-rx', ({ payload: p }) => {
+      const s = sessions.find((s) => s.path === p.path)
+      if (s) receive(s, Uint8Array.from(p.data))
+    })
+    await listen<{ path: string; error: string }>('serial-lost', ({ payload: p }) => {
+      const s = sessions.find((s) => s.path === p.path)
+      if (s) {
+        channel(s).pending?.fail(Error(p.error))
+        s.mode = 'data'
+        s.state = 'lost'
+        log(s, p.error)
+      }
+    })
+    const win = getCurrentWindow()
+    await win.onCloseRequested(async (e) => {
+      e.preventDefault()
+      await Promise.allSettled(sessions.slice().map(close))
+      await win.destroy()
+    })
+    window.setInterval(() => void refresh().catch(() => {}), 1800)
+  }
+  await import('./script').then((m) => m.install())
+  window.setInterval(() => {
+    for (const s of sessions) {
+      if (s.state !== 'open' || s.mode === 'data') continue
+      const ch = channel(s)
+      if (!ch.busy && Date.now() - ch.last > (s.mode === 'test' ? 450 : 2900))
+        void ch.serial(() => (s.mode === 'test' ? testRead(s) : read(s))).catch((e) => log(s, String(e)))
+    }
+  }, 250)
+  await refresh()
+}

@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.tel -text -whitespace
+*.pdf binary
+*.stl binary
+*.zip binary
+*.png binary
+*.ico binary

@@ -1,0 +1,120 @@
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import * as hub from './index'
+import { utf } from './codec'
+
+type Call = { method: string; args?: unknown[]; target?: string; id: string }
+export async function install() {
+  let selected = ''
+  const traffic = new WeakMap<
+    hub.Session,
+    { time: number; dir: string; bytes: number[]; frame?: hub.CanFrame }[]
+  >()
+  hub.subscribe((s, dir, b, frame) => {
+    const a = traffic.get(s) || []
+    if (!traffic.has(s)) traffic.set(s, a)
+    a.push({ time: Date.now(), dir, bytes: Array.from(b.subarray(0, 1024)), frame })
+    if (a.length > 100) a.shift()
+  })
+  function target(path?: string) {
+    const s =
+      hub.sessions.find((s) => s.path === (path || selected)) ||
+      (!path && !selected && hub.sessions.length === 1 ? hub.sessions[0] : null)
+    if (!s) throw Error('请指定已连接的目标端口 target')
+    return s
+  }
+  function api(path?: string) {
+    const get = () => target(path)
+    const state = () => {
+      const s = get()
+      return {
+        path: s.path,
+        state: s.state,
+        mode: s.mode,
+        config: s.config,
+        status: s.status,
+        remote: s.remote,
+        peer: s.peer,
+        rx: s.rx,
+        tx: s.tx,
+        test: s.test,
+      }
+    }
+    const enter = async (p = '') => {
+      await hub.enter(get(), p)
+      return state()
+    }
+    const methods = {
+      ping: () => ({ version: 2 }),
+      methods: (): string[] => Object.keys(methods),
+      ports: () => hub.ports.value,
+      devices: () => hub.sessions.map((s) => s.path),
+      connect: async (port: string, opts?: hub.SerialOptions) => {
+        const s = await hub.open(port, opts)
+        selected = ''
+        return s.path
+      },
+      disconnect: async () => {
+        const s = get()
+        await hub.close(s)
+        traffic.delete(s)
+        if (s.path === selected) selected = ''
+      },
+      tgt: (port?: string) => (selected = target(port).path),
+      enter,
+      gate: enter,
+      exit: () => hub.leave(get()),
+      query: async () => {
+        await hub.query(get())
+        return state()
+      },
+      status: () => get().status,
+      state,
+      peer: () => get().remote,
+      events: () => get().events,
+      warnings: () => get().status?.history,
+      log: () => traffic.get(get()) || [],
+      chart: () => (traffic.get(get()) || []).map((e) => [e.time, e.bytes.length, e.dir]),
+      pair: () => hub.pair(get()),
+      unpair: () => hub.unpair(get()),
+      send: (data: string | number[]) =>
+        hub.send(get(), typeof data === 'string' ? utf.encode(data) : Uint8Array.from(data)),
+      sendCan: (frame: hub.CanFrame) => hub.sendCan(get(), frame),
+      setParams: (local: Partial<hub.Config>, peer?: Partial<hub.Config>) => {
+        const s = get()
+        if (!s.config || (peer && !s.peer)) throw Error('请先读取目标配置')
+        return hub.apply(s, { ...s.config, ...local }, peer ? { ...s.peer!, ...peer } : undefined)
+      },
+      startTest: (kind: 'speed' | 'range') => hub.startTest(get(), kind),
+      stopTest: () => hub.stopTest(get()),
+      route: (name: string) => window.dispatchEvent(new CustomEvent('c3-route', { detail: name })),
+      theme: (name: string) => window.dispatchEvent(new CustomEvent('c3-theme', { detail: name })),
+    }
+    return methods
+  }
+  function call(method: string, args: unknown[] = [], path?: string) {
+    const methods = api(path)
+    if (!Object.hasOwn(methods, method)) throw Error('未知方法 ' + method)
+    return Reflect.apply(methods[method as keyof typeof methods], null, args)
+  }
+  Object.assign(window, {
+    C3: {
+      ...api(),
+      cmd: call,
+      cmdName: call,
+      on: hub.subscribe,
+      bridgeStart: () => invoke('bridge_start'),
+      bridgeStop: () => invoke('bridge_stop'),
+    },
+  })
+  if (isTauri())
+    await listen<Call>('c3-call', async ({ payload: p }) => {
+      let result
+      try {
+        result = { ok: true, data: (await call(p.method, p.args, p.target)) ?? null }
+      } catch (e) {
+        result = { ok: false, error: String(e) }
+      }
+      await invoke('c3_result', { id: p.id, result })
+    })
+}

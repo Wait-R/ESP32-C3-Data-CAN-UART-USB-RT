@@ -1,0 +1,13 @@
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$build = Join-Path $root '.build'
+New-Item -ItemType Directory -Force -Path $build | Out-Null
+$bin = Join-Path $build 'nodes.exe'
+$core = Join-Path $root 'device/main/core'
+$files = (Get-ChildItem -LiteralPath $core -Filter '*.c').FullName
+gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot 'nodes.c') $files -o $bin
+if ($LASTEXITCODE) { throw 'C test build failed' }
+& $bin
+if ($LASTEXITCODE) { throw 'Device tests failed' }
+node --experimental-strip-types (Join-Path $PSScriptRoot 'interop.mjs') $bin
+if ($LASTEXITCODE) { throw 'Protocol tests failed' }

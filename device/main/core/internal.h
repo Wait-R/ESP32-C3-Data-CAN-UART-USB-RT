@@ -1,0 +1,348 @@
+/**
+ * @file internal.h
+ * @brief 核心模块共享的协议常量、运行时状态和内部函数声明。
+ *
+ * 所有状态都集中在全局单例 Node g 中，由消费任务串行访问。这里定义的
+ * 枚举同时用于有线管理协议和 ESP-NOW 无线帧；改动枚举值会直接改变
+ * 线上协议，必须与桌面端 codec.ts 及协议说明保持同步。
+ */
+#pragma once
+#include "c3.h"
+#include <string.h>
+
+/** @brief 有线管理命令码与业务块类型；应答帧的命令码为请求值 | 0x80。 */
+enum {
+    ENTER = 1, /**< 进入配置：16 字节识别码 + 可选 0～32 字节密码。 */
+    READ,      /**< 读取本端配置快照；绑定时合并对端快照。 */
+    APPLY,     /**< 应用本端 52 字节配置，或本端+对端各 52 字节配置。 */
+    LEAVE,     /**< 退出配置并恢复业务。 */
+    PAIR,      /**< 发起无线配对。 */
+    UNPAIR,    /**< 解除本端绑定。 */
+    PASSWORD,  /**< 设置或清除配置口令（空负载清除）。 */
+    CLEAR,     /**< 清除统计与温度峰值。 */
+    RESET,     /**< 1 字节参数：0=重启，非 0=恢复出厂。 */
+    LED,       /**< 3 字节 RGB 灯光试色。 */
+    START,     /**< 1 字节测试类型：1=测距，2=吞吐。 */
+    STOP,      /**< 停止链路测试。 */
+    PING,      /**< 保活。 */
+    TEST,      /**< 读取 44 字节测试报告。 */
+    BYTES = 32, /**< 业务块：UART1/USB 原始字节流。 */
+    CAN_FRAME   /**< 业务块：压缩的经典 CAN 报文。 */
+};
+/** @brief ESP-NOW 无线消息类型；128 及以上为广播配对消息。 */
+enum {
+    HEART = 1,  /**< 心跳，携带本端代号和已见对端代号。 */
+    DATA,       /**< 业务负载：首字节为块类型，其后为数据。 */
+    ACK,        /**< 确认收到指定序号的数据块。 */
+    REQUEST,    /**< 远端配置请求：首字节为 READ/APPLY。 */
+    RESPONSE,   /**< 远端配置应答：操作码、结果码及可选数据。 */
+    PROBE,      /**< 链路测试探测（32 或 900 字节零填充）。 */
+    PONG,       /**< 测试应答，回显探测序号。 */
+    TRIAL,      /**< 配对试连帧（单播，使用临时密钥）。 */
+    TRIAL_OK,   /**< 配对试连应答（单播）。 */
+    DISCOVER = 128, /**< 广播：发现，负载为本端随机挑战。 */
+    OFFER,      /**< 广播：候选应答，携带发现者挑战和是否主动寻找。 */
+    INVITE,     /**< 广播：邀请，携带发起方公钥。 */
+    PROOF,      /**< 广播：公钥确认，携带证明哈希前 10 字节。 */
+    COMMIT,     /**< 广播：提交，携带证明哈希第 10～19 字节。 */
+    ACCEPT      /**< 广播：接受，携带证明哈希第 20～29 字节。 */
+};
+/** @brief 事件码；按 5 字节记录写入 Stats.history（事件码 + 开机秒数）。 */
+enum {
+    DISCONNECTED = 1, /**< 绑定链路超过约 1.8 秒未收到对端帧。 */
+    RECOVERED,        /**< 断线后重新收到对端帧。 */
+    OVERFLOW,         /**< 队列或驱动丢弃数据。 */
+    IO_ERROR,         /**< 有线接口、CAN、无线或配置应用出错。 */
+    BAD_PASS,         /**< 配置口令校验失败。 */
+    WARNING,          /**< 温度达到告警阈值。 */
+    HOT,              /**< 温度达到保护阈值，暂停业务。 */
+    COOL,             /**< 过温恢复，重新开始业务。 */
+    OPEN_NTC,         /**< NTC 开路（采样电压过高）。 */
+    SHORT_NTC,        /**< NTC 短路（采样电压过低）。 */
+    BOUND,            /**< 配对绑定提交成功。 */
+    UNBOUND,          /**< 本地解除绑定成功。 */
+    SAVED,            /**< 配置保存成功。 */
+    PURGED,           /**< 业务队列被主动清理。 */
+    EXPIRED,          /**< 本端配置会话超时。 */
+    RETRY,            /**< 数据块重传。 */
+    STORAGE,          /**< NVS 读取/写入失败。 */
+    PAIR_TIMEOUT      /**< 配对或试连提交超时，已回滚。 */
+};
+/**
+ * @brief 协议与队列尺寸常量。
+ *
+ * PAYLOAD 是单个业务块的有效负载上限；CFG/SNAP 分别是有线配置和快照的
+ * 序列化长度；HEAD 是无线帧头长度；UP/DOWN 是待发与待输出环形队列槽数。
+ */
+enum { PAYLOAD = 900, CFG = 52, SNAP = 140, HEAD = 20, UP = 32, DOWN = 14 };
+/**
+ * @brief 待发送或待输出的业务块。
+ *
+ * 上行块只保存负载；下行 USB 协议帧会在 data 前预留 14 字节头空间，并在
+ * 发送前封装成完整帧（n 变为含 18 字节帧开销的总长度）。
+ */
+typedef struct {
+    uint8_t data[PAYLOAD + 18]; /**< 业务负载；下行协议帧含 14 字节头空间和 4 字节 CRC。 */
+    uint32_t seq;   /**< 上行块无线序号（DATA 帧使用）。 */
+    uint32_t stamp; /**< 入队时间（毫秒）。 */
+    uint32_t sent;  /**< 最近一次提交无线发送的时间（毫秒）。 */
+    uint16_t n;     /**< 有效负载字节数；下行协议帧封装后包含帧头与 CRC。 */
+    uint16_t off;   /**< 下行块已经写出的字节数。 */
+    uint8_t port;   /**< 下行目标端口 C3_UART/C3_USB/C3_CAN。 */
+    uint8_t kind;   /**< 块类型 BYTES 或 CAN_FRAME。 */
+    bool started;   /**< 上行：已发送过；下行：协议帧已封装并开始写出。 */
+} Block;
+/**
+ * @brief 单个输入端口（UART1/USB）的管理帧/透明流共用解析缓存。
+ *
+ * n 是当前候选帧的物理字节数；超过 C3_MTU 的合法管理帧由 parse() 拒绝，
+ * 最长有效候选帧为 1024 + 18 字节。stamp 为最后一个字节的时间，用于 90 ms
+ * 中断超时回退。7 位 UART 模式下缓存的是二次编码后的字节。
+ */
+typedef struct {
+    uint8_t data[1042];
+    uint16_t n;
+    uint32_t stamp;
+} Parser;
+/**
+ * @brief 持久化到 NVS 的配置与绑定记录。
+ *
+ * version 固定为 0x324c3343（小端字节 "C3L2"）；crc 覆盖结构体此前所有
+ * 字节。bound 为 true 时 peer/lmk 有效；locked 为 true 时 hash 为
+ * SHA-256(salt || 口令) 的摘要。配对试连期间内存中的 g.nv 可能临时改变，
+ * 但 flash 中仍保留旧记录，直到双向同步成功才提交。
+ */
+typedef struct {
+    uint32_t version;
+    C3Config cfg;
+    uint8_t peer[6], lmk[16], salt[16], hash[32];
+    bool bound, locked;
+    uint32_t crc;
+} Settings;
+/**
+ * @brief 持久化运行统计。
+ *
+ * drops 同时累计被清理的缓冲字节数和驱动报告的丢弃次数，不能直接当作
+ * 丢包率。history 为 8 条由新到旧的 5 字节事件记录：1 字节事件码 +
+ * 4 字节小端开机秒数；全 0 表示空记录。
+ */
+typedef struct {
+    int16_t peak;
+    uint32_t drops, errors, disconnects, retries;
+    uint8_t history[40];
+    uint32_t crc;
+} Stats;
+/**
+ * @brief 配对发现、认证、试连和提交的临时状态。
+ *
+ * 握手使用 P-256 ECDH，并把双方地址、随机挑战按发起方/响应方固定顺序
+ * 摘要：输入后追加 1 得到 16 字节 LMK，追加 2 得到 32 字节证明哈希。
+ * 广播阶段收集最多 4 个候选；进入试连后先配置临时单播密钥，只有正常
+ * 业务代号的收发同步成功后才把绑定写入 NVS，超时则用 previous/old_enc
+ * 恢复原配置。stage 取 0 或 INVITE～TRIAL_OK 的配对阶段值。
+ */
+typedef struct {
+    uint32_t since;      /**< 本次配对开始时间（毫秒）。 */
+    uint32_t last;       /**< 最近一次发送配对帧的时间（毫秒）。 */
+    uint32_t nonce;      /**< 本端随机挑战（随机数 | 1）。 */
+    uint32_t other;      /**< 对端随机挑战。 */
+    uint32_t until;      /**< 试连提交/回滚期限（毫秒）。 */
+    uint32_t challenge[4]; /**< OFFER 候选中各对端的挑战。 */
+    uint8_t peer[6];     /**< 当前握手对端 MAC。 */
+    uint8_t mac[4][6];   /**< OFFER 候选 MAC 列表。 */
+    uint8_t active[4];   /**< 候选是否主动寻找绑定（OFFER 中的 seeking 位）。 */
+    uint8_t count;       /**< 候选数量 0～4。 */
+    uint8_t stage;       /**< 当前阶段：0 或 INVITE/PROOF/COMMIT/ACCEPT/TRIAL/TRIAL_OK。 */
+    uint8_t proof[32];   /**< 双方摘要确认值，前 30 字节分三段随握手帧发送。 */
+    uint8_t lmk[16];     /**< 由 ECDH 秘密派生的 ESP-NOW 单播密钥。 */
+    uint8_t pub[65];     /**< 本端公钥缓存；作为响应方收到 INVITE 时导出。 */
+    Settings previous;   /**< 试连前的持久化设置，用于回滚。 */
+    bool seeking;        /**< 本端主动广播发现（按键或 PAIR 发起）。 */
+    bool initiator;      /**< 本端是握手发起方（影响摘要顺序和试连应答角色）。 */
+    bool trial;          /**< 已用临时密钥配置单播对端，尚未完成绑定。 */
+    bool provisional;    /**< g.nv 中是试连临时绑定，flash 仍是旧记录。 */
+    bool old_enc;        /**< 试连前的 running_enc，回滚时恢复。 */
+} Pairing;
+/**
+ * @brief 链路测试（测距/吞吐）统计状态。
+ *
+ * kind=1 使用 32 字节探测包并限制约 100 ms 间隔；kind=2 使用 900 字节包。
+ * seq 为当前探测序号，tx/rx 为发送/应答数，lost 为超时且已重试一次仍失败
+ * 的探测数，retries 为同序号重发数，total/max 为往返毫秒累计/最大值。
+ * waiting 表示正在等待 PONG；bytes 记录该探测是否已重发过一次。
+ */
+typedef struct {
+    uint32_t since, last, seq, tx, rx, lost, retries, disconnects, total, max, reconnect, bytes;
+    uint8_t kind;
+    bool waiting;
+} TestState;
+/**
+ * @brief 核心层全部运行时状态。
+ *
+ * 队列约定：up 环形队列从 first 开始共 count 项，保存等待无线确认的业务；
+ * down 环形队列从 out 开始共 used 项，保存等待串口/USB/CAN 输出的业务。
+ * 所有时间均为 32 位毫秒时间戳，使用 age()/due() 处理回绕。
+ */
+typedef struct {
+    const C3Hal *h; /**< 平台回调表。 */
+    Settings nv;    /**< 当前生效的配置、绑定和口令记录。 */
+    Stats stats;    /**< 运行统计与事件历史。 */
+    /**
+     * 时间与显示状态：当前时间、启动时间、统计保存时间、速率计算时间、
+     * 事件闪烁起点、累计流量字节、上次 LED 刷新、最近业务活动、彩虹相位、
+     * 平滑流量、按下毫秒数、试灯时间。
+     */
+    uint32_t now, boot, saved, changed, blink, traffic, light_at, last_data, hue, speed, key, test_led;
+    uint8_t mac[6]; /**< 本机站点 MAC。 */
+    uint8_t rgb[3]; /**< 最近一次 LED 试色 RGB。 */
+    uint8_t sensor; /**< NTC 故障事件码：0、OPEN_NTC 或 SHORT_NTC。 */
+    uint8_t port;   /**< 当前本端配置会话占用的端口；0 表示未配置。 */
+    uint8_t rate;   /**< 当前无线档位 1/2/3（由 radio 配置或自动档选择）。 */
+    /**
+     * 业务计数与时间节点：本次启动/清统计后的收字节数、发字节数、
+     * 断线时刻（测试重连用时）、最近有效对端帧、最近有效本端命令、
+     * 受控会话截止、延迟应用/重启截止、最近心跳节点、自动速率评估、
+     * 过温冷却起点。
+     */
+    uint32_t rx, tx, down_at, contact, last_host, guest_end, deadline, last_heart, last_rate, cool_at;
+    int16_t temp; /**< 当前温度（0.1 ℃）；INT16_MIN 表示采样无效。 */
+    int8_t rssi;  /**< 最近一帧对端无线信号强度（dBm）。 */
+    /**
+     * 状态标志：本端过温、温度告警、冷却计时、本端配置主机、被对端配置、
+     * 对端过温、统计待保存、链路已连接、代次已同步、等待重启、切换延迟、
+     * 硬件故障、试灯中。
+     */
+    bool hot, alarm, cooling, host, guest, remote_hot, dirty, linked, synced, reboot, delayed, fault,
+        active_led;
+    /**
+     * 链路与协议标志：实际无线加密状态、无线发送在途、收到过业务序号、
+     * 对端处于配置模式、待发 ACK、待答 PONG、UART1 七位模式、代次切换围栏、
+     * 对端配置兼容。
+     */
+    bool running_enc, busy, got_seq, peer_host, ack, active_test, uart7, fence, compatible;
+    /**
+     * 链路代次与序号：本端代次、已见对端代次、下一个上行序号、
+     * 已接收的最近序号、最近无线提交时间、未使用保留字段、
+     * 最近提交帧的序号与类型、待确认序号。
+     */
+    uint32_t epoch, seen, next_seq, last_seq, radio_at, probe_id, sent_seq, ack_seq;
+    uint8_t sent_kind; /**< 最近提交无线帧的类型，用于发送失败时判断是否 DATA。 */
+    /** 待无线确认队列 up：从 first 开始 count 项；待输出队列 down：从 out 开始 used 项。 */
+    Block up[UP], down[DOWN];
+    unsigned first; /**< up 队首下标。 */
+    unsigned count; /**< up 队列项数。 */
+    unsigned out;   /**< down 队首下标。 */
+    unsigned used;  /**< down 队列项数。 */
+    Parser parser[2]; /**< 输入解析缓存：0=UART1，1=USB。 */
+    /**
+     * 管理应答组装缓冲区（含 7 位编码膨胀）、待发远端配置请求
+     * （操作码+52 字节）、待发远端配置应答（操作码+结果码+快照）。
+     */
+    uint8_t answer[640], req[CFG + 1], reply[SNAP + 2];
+    /** 应答总字节数、已写出字节数、待发应答长度、待发请求长度、请求编号。 */
+    uint16_t answer_n, offset, reply_n, req_n, req_id;
+    uint8_t answer_port; /**< 管理应答写回的有线端口。 */
+    /** 远端请求最近重发时间、请求开始时间、本端 RPC 序号、对端请求编号、应答写超时起点、待答 PONG 序号。 */
+    uint32_t req_at, req_start, rpc, reply_id, last_cmd, pong;
+    C3Config pending; /**< 两端配置提交时暂存的本端新配置。 */
+    TestState test;   /**< 链路测试状态。 */
+    Pairing pair;     /**< 配对状态。 */
+} Node;
+/** @brief 全局核心状态单例。 */
+extern Node g;
+/** @brief 当前生效配置的便捷访问宏。 */
+#define cfg_now (g.nv.cfg)
+/** @brief 读取小端 16 位整数。 */
+static inline uint16_t rd16(const uint8_t *p)
+{
+    return p[0] | (uint16_t)p[1] << 8;
+}
+/** @brief 读取小端 32 位整数。 */
+static inline uint32_t rd32(const uint8_t *p)
+{
+    return rd16(p) | (uint32_t)rd16(p + 2) << 16;
+}
+/** @brief 写入小端 16 位整数。 */
+static inline void wr16(uint8_t *p, uint16_t n)
+{
+    p[0] = (uint8_t)n;
+    p[1] = (uint8_t)(n >> 8);
+}
+/** @brief 写入小端 32 位整数。 */
+static inline void wr32(uint8_t *p, uint32_t n)
+{
+    wr16(p, n);
+    wr16(p + 2, n >> 16);
+}
+/** @brief 当前时间距离 then 的毫秒差，允许 32 位时间戳回绕。 */
+static inline uint32_t age(uint32_t then)
+{
+    return g.now - then;
+}
+/** @brief 判断 32 位时间戳 time 是否已到期（有符号差值处理回绕）。 */
+static inline bool due(uint32_t time)
+{
+    return (int32_t)(g.now - time) >= 0;
+}
+/** @brief 判断端口是否处于 7 位 UART 管理帧二次编码模式。 */
+static inline bool seven(unsigned port)
+{
+    return port == C3_UART && g.uart7;
+}
+/** @brief 判断配置是否为本地直通模式 M05～M07（不经过无线链路）。 */
+static inline bool local(void)
+{
+    return cfg_now.mode >= 5;
+}
+/** @brief 计算 CRC-32/ISO-HDLC（反射多项式 0xEDB88320，初值与结果取反）。 */
+uint32_t checksum(const void *buf, size_t n);
+/** @brief 追加一条事件历史（同事件同一秒内去重）并标记统计待保存。 */
+void event(unsigned ev);
+/** @brief 累计丢弃量、记录事件并触发闪烁（PURGED 事件不闪烁）。 */
+void lost(unsigned n, unsigned ev);
+/** @brief 更新最近一次发送或接收业务数据的时间和累计流量。 */
+void activity(unsigned n);
+/** @brief 清空上下行队列、解析器和协议时序；rotate 为 true 时更新本端代次。 */
+void purge(bool rotate);
+/** @brief 应用当前有线配置，并根据配置更新七位 UART、无线档位/加密并重配无线。 */
+void apply_hw(void);
+/** @brief 计算设置记录 CRC 并写入 NVS；失败记录 STORAGE 事件。 */
+bool persist(const Settings *s);
+/** @brief 若配置有变化则保存到 NVS 并记录 SAVED 事件。 */
+bool save_config(const C3Config *c);
+/** @brief 恢复默认配置、清统计和队列，并在 150 ms 后重启。 */
+void factory(void);
+/** @brief 清空统计和收发抖动量，更新最高温度并立即保存。 */
+void clear_stats(void);
+/** @brief 解除当前无线绑定、清空配对状态并重配无线。 */
+void disconnect_peer(void);
+/** @brief 使用当前绑定/密钥/加密/档位重新配置 ESP-NOW 对端。 */
+void configure_radio(void);
+/** @brief 开始一次新的配对发现或重新发现。 */
+void pair_start(void);
+/** @brief 处理收到的配对/试连帧。 */
+void pair_rx(const uint8_t *mac, unsigned k, const uint8_t *p, unsigned n);
+/** @brief 推进配对状态机；返回 true 表示本 tick 已提交无线帧。 */
+bool pair_tick(void);
+/** @brief 组装并提交一帧带 20 字节无线头的 ESP-NOW 报文。 */
+bool air(unsigned k, uint32_t seq, const uint8_t *body, unsigned n);
+/** @brief 推进无线超时、队列、心跳、远端 RPC、测试和业务发送。 */
+void radio_tick(void);
+/** @brief 推进输入解析超时、管理应答写出和下行队列输出。 */
+void wire_tick(void);
+/** @brief 处理配置会话超时和远端配置请求超时。 */
+void control_tick(void);
+/** @brief 退出本端配置会话并延迟恢复有线配置。 */
+void leave_config(void);
+/** @brief 处理无线配置主机发来的 READ/APPLY 配置请求并生成应答。 */
+void remote_req(uint32_t id, const uint8_t *data, unsigned n);
+/** @brief 处理被配置对端返回的 RPC 应答并完成本端提交。 */
+void remote_reply(uint32_t id, const uint8_t *data, unsigned n);
+/** @brief 处理一条有线管理命令并准备应答。 */
+void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigned n);
+/** @brief 序列化管理帧（9 字节头 + 命令/序号/长度 + 负载 + CRC）。 */
+unsigned frame(uint8_t *out, uint8_t k, uint16_t id, const uint8_t *b, unsigned n);
+/** @brief 把业务负载放入目标端口输出队列（或本地直通回送）。 */
+bool deliver(uint8_t k, const uint8_t *b, unsigned n, unsigned src);
+/** @brief 移除 up 队首；drop 为 true 时把被丢弃的字节计入 OVERFLOW。 */
+void dequeue(bool drop);

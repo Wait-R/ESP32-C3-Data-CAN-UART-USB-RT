@@ -1,0 +1,428 @@
+/**
+ * @file wired.c
+ * @brief UART1、USB Serial/JTAG 与 TWAI 有线驱动适配。
+ *
+ * 引脚：UART1 TX=GPIO5、RX=GPIO4；CAN TX=GPIO7、RX=GPIO6；USB 使用芯片
+ * 内置 Serial/JTAG。UART1 只安装 8 KB 接收缓冲和事件队列（发送缓冲为 0），
+ * 尚未进入 FIFO 的字节由核心输出队列保存，避免驱动层与核心队列重复缓存。
+ * CAN 接收中断只把帧送入 48 槽队列，CAN 发送通过 transmitting 保证同时
+ * 只有一帧在途。USB 连接状态在此做 40 ms 去抖后通知核心。
+ */
+#include "platform.h"
+
+#include <stdatomic.h>
+#include <string.h>
+#include "driver/gpio.h"
+#include "driver/uart.h"
+#include "driver/usb_serial_jtag.h"
+#include "esp_attr.h"
+#include "esp_twai.h"
+#include "esp_twai_onchip.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "hal/uart_ll.h"
+
+#define TRAFFIC UART_NUM_1
+#define UART_TX GPIO_NUM_5
+#define UART_RX GPIO_NUM_4
+#define CAN_TX GPIO_NUM_7
+#define CAN_RX GPIO_NUM_6
+
+static usb_serial_jtag_driver_config_t usb_config = {
+    .rx_buffer_size = 8192, .tx_buffer_size = 2048,
+};
+static QueueHandle_t uart_events, bus_frames;
+static bool uart_payload, usb_payload;
+static C3Config current;
+static twai_node_handle_t bus;
+static atomic_bool transmitting;
+static atomic_uint bus_drops;
+static uint32_t last_start, last_status, last_errors;
+static bool recovering;
+
+/**
+ * @brief TWAI 接收中断回调。
+ *
+ * 立即从节点取出一帧并转换为 C3Can。拒绝 DLC>8、CAN FD 帧（fdf）及驱动
+ * 读取失败的帧并计入 bus_drops。接收队列满时丢弃最旧一帧再放入新帧，
+ * 同时累计丢弃数。返回是否有更高优先级任务被唤醒。
+ */
+static bool IRAM_ATTR rx_done(twai_node_handle_t node, const twai_rx_done_event_data_t *event, void *ctx)
+{
+    (void)event;
+    (void)ctx;
+    C3Can f = {0};
+    twai_frame_t msg = {.buffer = f.data, .buffer_len = sizeof f.data};
+    if (twai_node_receive_from_isr(node, &msg) != ESP_OK || msg.header.dlc > 8 || msg.header.fdf) {
+        atomic_fetch_add(&bus_drops, 1);
+        return false;
+    }
+    f.id = msg.header.id;
+    f.dlc = msg.header.dlc;
+    f.ext = msg.header.ide;
+    f.rtr = msg.header.rtr;
+    BaseType_t wake = pdFALSE;
+    if (xQueueSendFromISR(bus_frames, &f, &wake) != pdTRUE) {
+        C3Can discarded;
+        xQueueReceiveFromISR(bus_frames, &discarded, &wake);
+        xQueueSendFromISR(bus_frames, &f, &wake);
+        atomic_fetch_add(&bus_drops, 1);
+    }
+    return wake == pdTRUE;
+}
+
+/**
+ * @brief TWAI 发送完成中断回调。
+ *
+ * 发送失败计入 bus_drops；无论成功失败都清除 transmitting 标志，让
+ * wired_can() 可以提交下一帧。返回 false 表示不需要任务切换。
+ */
+static bool IRAM_ATTR tx_done(twai_node_handle_t node, const twai_tx_done_event_data_t *event, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    if (!event->is_tx_success) {
+        atomic_fetch_add(&bus_drops, 1);
+    }
+    atomic_store(&transmitting, false);
+    return false;
+}
+
+/**
+ * @brief 将 CAN_TX 引脚释放为普通输出并保持高电平（总线隐性）。
+ *
+ * 在监听模式、当前路径不使用 CAN 或节点停止时调用，确保外部收发器
+ * 不会把已删除/禁用的控制器输出误驱动为显性。
+ */
+static void recessive(void)
+{
+    // Detach TWAI TX completely for listen-only, inactive routes and configuration.
+    ESP_ERROR_CHECK(gpio_reset_pin(CAN_TX));
+    ESP_ERROR_CHECK(gpio_set_level(CAN_TX, 1));
+    ESP_ERROR_CHECK(gpio_set_direction(CAN_TX, GPIO_MODE_OUTPUT));
+}
+
+/**
+ * @brief 停止并删除当前 TWAI 节点，清空接收队列。
+ *
+ * 总线关闭（bus-off）状态下节点已经被硬件禁用，因此忽略 disable 返回值；
+ * 删除节点可避免重新使能时恢复旧发送。随后把 TX 置为隐性并复位在途标志。
+ */
+static void stop_bus(void)
+{
+    if (bus) {
+        // Merely disabling a node can resume its previous transmission when re-enabled.
+        twai_node_disable(bus); // a bus-off node is already disabled
+        ESP_ERROR_CHECK(twai_node_delete(bus));
+        bus = NULL;
+        recessive();
+        atomic_store(&transmitting, false);
+    }
+    xQueueReset(bus_frames);
+}
+
+/** @brief 当前配置是否需要启用 CAN 节点（M02，或用 CAN 作为本端入口的 M04、M06）。 */
+static bool bus_selected(void)
+{
+    return current.mode == 2 || (current.mode == 4 && !current.usb_end) || current.mode == 6;
+}
+
+/**
+ * @brief 按比特率配置 TWAI 位时序。
+ *
+ * 不使用 IDF 自动分频，因为 80 MHz 下自动分频可能选出 25 个时间量，而
+ * C3 的第一段最多 16 个时间量，会把采样点降到约 68%。这里按速率手工
+ * 选择时间量：<500k 用 16，800k 用 10，其余用 20；tseg2 在 1M/500k/其余
+ * 分别为 5/4/2；要求 80 MHz 能被 quanta×bitrate 整除，否则拒绝配置。
+ * @return 时序写入节点成功返回 true。
+ */
+static bool set_bus_timing(void)
+{
+    // At 80 MHz the IDF automatic divider can select 25 quanta. On the C3 the
+    // first segment is limited to 16, moving the sample point down to 68%.
+    unsigned quanta = current.can < 500000 ? 16 : current.can == 800000 ? 10 : 20;
+    unsigned tseg2 = current.can == 1000000 ? 5 : current.can == 500000 ? 4 : 2;
+    unsigned divisor = quanta * current.can;
+    if (!divisor || 80000000U % divisor) {
+        return false;
+    }
+    twai_timing_advanced_config_t timing = {
+        .brp = 80000000U / divisor,
+        .tseg_1 = quanta - tseg2 - 1,
+        .tseg_2 = tseg2,
+        .sjw = tseg2 / 2,
+    };
+    return twai_node_reconfig_timing(bus, &timing, NULL) == ESP_OK;
+}
+
+/**
+ * @brief 创建、配置并使能一个 TWAI 节点。
+ *
+ * 使用 APB 时钟、无限发送重试（fail_retry_cnt=-1）、深度 1 的发送队列；
+ * 监听模式不接管 TX 引脚（由 recessive() 保持隐性）。任何一步失败都会
+ * 调用 stop_bus() 清理并返回 false。
+ * @param now 当前毫秒时间戳，用于记录启动与状态轮询时刻。
+ */
+static bool start_bus(uint32_t now)
+{
+    last_start = now;
+    last_status = now;
+    last_errors = 0;
+    recovering = false;
+    twai_onchip_node_config_t config = {
+        .io_cfg = {
+            .tx = current.listen ? GPIO_NUM_NC : CAN_TX, .rx = CAN_RX,
+            .bus_off_indicator = GPIO_NUM_NC, .quanta_clk_out = GPIO_NUM_NC,
+        },
+        .clk_src = TWAI_CLK_SRC_APB, .bit_timing.bitrate = current.can,
+        .fail_retry_cnt = -1, .tx_queue_depth = 1,
+        .flags.enable_listen_only = current.listen,
+    };
+    const twai_event_callbacks_t callbacks = {.on_rx_done = rx_done, .on_tx_done = tx_done};
+    if (twai_new_node_onchip(&config, &bus) != ESP_OK) {
+        bus = NULL;
+        recessive();
+        return false;
+    }
+    if (!set_bus_timing() || twai_node_register_event_callbacks(bus, &callbacks, NULL) != ESP_OK
+        || twai_node_enable(bus) != ESP_OK) {
+        stop_bus();
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief 提交一帧 CAN 数据帧或远程帧。
+ *
+ * 仅在节点已启动、非监听模式、CAN 未暂停且没有在途发送时接受。驱动在
+ * 发送完成中断前借用 twai_frame_t 和 payload 缓冲区，因此使用静态变量
+ * 保存当前帧，并用 transmitting 防止覆盖。发送提交失败立即释放该标志。
+ * @return 驱动接受发送请求返回 true。
+ */
+bool wired_can(const C3Can *f)
+{
+    // The driver borrows both pointers until the TX completion interrupt.
+    static twai_frame_t tx;
+    static uint8_t payload[8];
+    if (!bus || current.listen || f->dlc > 8 || c3_paused() || atomic_load(&transmitting)) {
+        return false;
+    }
+    memcpy(payload, f->data, f->dlc);
+    tx = (twai_frame_t){
+        .header = {.id = f->id, .ide = f->ext, .rtr = f->rtr, .dlc = f->dlc},
+        .buffer = payload, .buffer_len = f->rtr ? 0 : f->dlc,
+    };
+    atomic_store(&transmitting, true);
+    if (twai_node_transmit(bus, &tx, 0) != ESP_OK) {
+        atomic_store(&transmitting, false);
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief 维护 CAN 节点并读取接收帧。
+ *
+ * 每次调用先上报告省的中断丢弃计数。若当前配置不需要 CAN 或核心暂停则
+ * 停止节点；节点不存在时每 250 ms 尝试重建一次。运行中每 250 ms 读取
+ * 状态：总线错误计数增量上报为接口错误；bus-off 时调用 twai_node_recover()
+ * 并置 recovering，退出 bus-off 后清除。每次最多从接收队列取 32 帧送入
+ * c3_can()，避免单次轮询占用过久。
+ */
+static void poll_bus(uint32_t now)
+{
+    unsigned n = atomic_exchange(&bus_drops, 0);
+    if (n) {
+        c3_fault(n, 1, now);
+    }
+    if (!bus_selected() || c3_paused()) {
+        if (bus) {
+            stop_bus();
+        }
+        return;
+    }
+    if (!bus) {
+        if (now - last_start >= 250 && !start_bus(now)) {
+            c3_fault(0, 1, now);
+        }
+        return;
+    }
+    if (now - last_status >= 250) {
+        last_status = now;
+        twai_node_status_t status;
+        twai_node_record_t record;
+        if (twai_node_get_info(bus, &status, &record) == ESP_OK) {
+            if (record.bus_err_num != last_errors) {
+                c3_fault(0, record.bus_err_num - last_errors, now);
+                last_errors = record.bus_err_num;
+            }
+            if (status.state != TWAI_ERROR_BUS_OFF) {
+                recovering = false;
+            } else if (!recovering && twai_node_recover(bus) == ESP_OK) {
+                last_errors = 0;
+                recovering = true;
+                c3_fault(0, 1, now);
+            }
+        }
+    }
+    C3Can f;
+    for (int i = 0; i < 32 && xQueueReceive(bus_frames, &f, 0) == pdTRUE; ++i) {
+        c3_can(&f, now);
+    }
+}
+
+/**
+ * @brief 初始化有线驱动。
+ *
+ * 先把 CAN TX 置为隐性，创建 48 槽 CAN 接收队列，安装 USB Serial/JTAG
+ * 驱动（RX 8192、TX 2048），安装 UART1 驱动（RX 8192、TX 缓冲 0、事件队列
+ * 48），并绑定 UART1 引脚。
+ */
+void wired_init(void)
+{
+    recessive();
+    bus_frames = xQueueCreate(48, sizeof(C3Can));
+    ESP_ERROR_CHECK(bus_frames ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb_config));
+    // No software TX queue on UART1. The core owns all bytes not yet handed to the FIFO.
+    ESP_ERROR_CHECK(uart_driver_install(TRAFFIC, 8192, 0, 48, &uart_events, 0));
+    ESP_ERROR_CHECK(uart_set_pin(TRAFFIC, UART_TX, UART_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+}
+
+/**
+ * @brief 应用新的有线接口配置。
+ *
+ * 先校验数据位和校验位，配置 UART1 的波特率、数据位、校验、停止位，并将
+ * 接收阈值设为 64 字节、接收超时设为 2 个符号；然后停止 CAN 节点、保存
+ * 新配置，并在需要且核心未暂停时启动 CAN。若核心正处于过温/对端过温等
+ * 暂停状态，则只记录配置并保持节点停止，待恢复后由 poll_bus() 按需重建。
+ * @return UART 配置成功且 CAN 能启动（或无需启动）时返回 true。
+ */
+bool wired_apply(const C3Config *cfg)
+{
+    static const uart_parity_t parity[] = {UART_PARITY_DISABLE, UART_PARITY_ODD, UART_PARITY_EVEN};
+    if (cfg->parity > 2 || !(cfg->bits == 7 || cfg->bits == 8)) {
+        return false;
+    }
+    uart_config_t config = {
+        .baud_rate = (int)cfg->baud,
+        .data_bits = cfg->bits == 7 ? UART_DATA_7_BITS : UART_DATA_8_BITS,
+        .parity = parity[cfg->parity],
+        .stop_bits = cfg->stop == 1 ? UART_STOP_BITS_1 : UART_STOP_BITS_2,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, .source_clk = UART_SCLK_DEFAULT,
+    };
+    if (uart_param_config(TRAFFIC, &config) != ESP_OK
+        || uart_set_rx_full_threshold(TRAFFIC, 64) != ESP_OK
+        || uart_set_rx_timeout(TRAFFIC, 2) != ESP_OK) {
+        return false;
+    }
+    stop_bus();
+    current = *cfg;
+    return !bus_selected() || c3_paused() || start_bus(clock_ms());
+}
+
+/**
+ * @brief 非阻塞写出一段业务或管理数据。
+ *
+ * UART1 通过 uart_tx_chars() 最多写入 FIFO 可容纳的字节数；USB 仅在主机
+ * 已连接时调用 usb_serial_jtag_write_bytes() 非阻塞写入。配置模式下不把
+ * 写入计为业务负载（防止随后 flush 重置管理应答使用的硬件缓冲）。
+ * @return 实际写入的字节数，0 表示端口不可写或已满。
+ */
+size_t wired_write(unsigned port, const uint8_t *data, size_t size)
+{
+    int n = 0;
+    if (port == C3_UART) {
+        n = uart_tx_chars(TRAFFIC, (const char *)data, size);
+        if (n > 0 && !c3_paused()) {
+            uart_payload = true;
+        }
+    } else if (port == C3_USB && usb_serial_jtag_is_connected()) {
+        n = usb_serial_jtag_write_bytes(data, size, 0);
+        if (n > 0 && !c3_paused()) {
+            usb_payload = true;
+        }
+    }
+    return n > 0 ? (size_t)n : 0;
+}
+
+/**
+ * @brief 清空有线端口的在途数据。
+ *
+ * 停止 CAN 节点，并把 last_start 回拨 250 ms，使下一次 poll_bus() 若路径
+ * 仍需要 CAN 时可立即重建。清空 UART1 接收 FIFO 和事件队列；只有上次
+ * 写出过业务数据时才复位 UART TX FIFO。USB 先尝试不等待地确认发送完成：
+ * 若仍有在途数据则卸载并重新安装软件驱动环形缓冲（不卸载 USB 外设）；
+ * 否则排空接收环形缓冲。最后清除业务负载标志。
+ */
+void wired_flush(void)
+{
+    stop_bus();
+    last_start = clock_ms() - 250;
+    uart_flush_input(TRAFFIC);
+    xQueueReset(uart_events);
+    if (uart_payload) {
+        uart_ll_txfifo_rst(UART_LL_GET_HW(TRAFFIC));
+        uart_payload = false;
+    }
+    if (usb_payload && usb_serial_jtag_wait_tx_done(0) != ESP_OK) {
+        // No USB TX-discard API. Recreate the software rings, keeping the USB peripheral attached.
+        ESP_ERROR_CHECK(usb_serial_jtag_driver_uninstall());
+        ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb_config));
+    } else {
+        uint8_t sink[128];
+        for (unsigned i = 0; i < 65 && usb_serial_jtag_read_bytes(sink, sizeof sink, 0) > 0; ++i) {}
+    }
+    usb_payload = false;
+}
+
+/**
+ * @brief 轮询 USB 连接、UART 事件和三类有线输入。
+ *
+ * USB 断开持续 40 ms 才通知核心，避免枚举抖动误退出配置。UART 事件中
+ * FIFO 溢出计为丢弃，任何非 UART_DATA 事件（溢出、校验/帧错误、break 等）
+ * 都计为错误并一次性上报。随后最多进行 4 轮、每轮最多 1024 字节的 UART
+ * 和 USB 读取，按端口送入 c3_input()，最后维护 CAN 并取出接收帧。
+ */
+void wired_poll(void)
+{
+    static bool attached;
+    static uint32_t last_usb;
+    uint32_t now = clock_ms();
+    if (usb_serial_jtag_is_connected()) {
+        last_usb = now;
+        attached = true;
+    } else if (attached && now - last_usb >= 40) {
+        attached = false;
+        c3_usb_lost(now);
+    }
+    uart_event_t event;
+    unsigned drops = 0, errors = 0;
+    while (xQueueReceive(uart_events, &event, 0) == pdTRUE) {
+        if (event.type == UART_FIFO_OVF) {
+            ++drops;
+        }
+        if (event.type != UART_DATA) {
+            ++errors;
+        }
+    }
+    if (errors) {
+        c3_fault(drops, errors, now);
+    }
+    uint8_t bytes[1024];
+    for (int i = 0; i < 4; ++i) {
+        int n = uart_read_bytes(TRAFFIC, bytes, sizeof bytes, 0);
+        if (n > 0) {
+            c3_input(C3_UART, bytes, n, clock_ms());
+        }
+        int u = usb_serial_jtag_read_bytes(bytes, sizeof bytes, 0);
+        if (u > 0) {
+            c3_input(C3_USB, bytes, u, clock_ms());
+        }
+        if (n <= 0 && u <= 0) {
+            break;
+        }
+    }
+    poll_bus(clock_ms());
+}
