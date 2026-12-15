@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description"
+    content="C3Link 调试助手：ESP32-C3 数据收发器上位机。22 字节进门帧 + C3+ 命令行协议，串口（Web Serial）或内置模拟器，带本地 HTTP 桥供 AI 调用。" />
+  <meta name="color-scheme" content="light dark" />
+  <title>C3Link 调试助手 · ESP32-C3 数据收发器</title>
+  <script>
+    (() => {
+      try {
+        const saved = localStorage.getItem("c3link-theme");
+        const theme = saved === "light" || saved === "dark"
+          ? saved
+          : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.style.colorScheme = theme;
+      } catch { }
+    })();
+  </script>
+  <link rel="stylesheet" href="assets/styles.css" />
+</head>
+
+<body>
+  <a class="skip-link" href="#mainContent">跳到主要内容</a>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-block">
+        <a class="brand-home" href="#home" aria-label="返回概览">
+          <svg class="brand-logo" viewBox="0 0 44 32" role="img" aria-label="C3Link">
+            <path d="M4 16h5" />
+            <path d="M9 16c0-6 4-10 9-10" />
+            <path d="M9 16c0 6 4 10 9 10" />
+            <circle cx="24" cy="16" r="4.5" />
+            <path d="M31 6c5 3 5 17 0 20" />
+            <path d="M36 3c7 5 7 21 0 26" />
+          </svg>
+        </a>
+        <div class="brand-text">
+          <strong>C3Link <span class="brand-sub">调试助手</span></strong>
+          <p>ESP32-C3 数据收发器 · ESP-NOW 双向透传</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="themeSwitchButton" class="ghost-button icon-only" type="button" aria-label="切换主题"
+          title="切换主题">☾</button>
+        <span id="secureState" class="state-pill" data-state="idle">检测环境</span>
+        <button id="connectButton" class="primary-button" type="button">
+          <span aria-hidden="true">↔</span>
+          <span id="connectButtonLabel">连接</span>
+        </button>
+        <button id="disconnectButton" class="icon-button" type="button" disabled aria-label="断开连接"
+          title="断开连接">⏻</button>
+      </div>
+    </header>
+
+    <aside class="sidebar" aria-label="导航">
+      <section class="panel sidebar-panel" data-panel="workspace">
+        <div class="panel-heading">
+          <h2>工作台</h2>
+          <button type="button" class="icon-button collapse-toggle" aria-expanded="true" aria-label="折叠"
+            title="折叠">▾</button>
+        </div>
+        <div class="panel-body nav-list">
+          <button class="device-item" type="button" data-route="home">
+            <span class="device-icon" aria-hidden="true">◉</span>
+            <span><strong>概览</strong><small>状态 / 去向 / 彩灯</small></span>
+          </button>
+          <button class="device-item" type="button" data-route="config">
+            <span class="device-icon" aria-hidden="true">⚙</span>
+            <span><strong>配置模式</strong><small>进门帧 / 参数 / 命令行</small></span>
+          </button>
+          <button class="device-item" type="button" data-route="link">
+            <span class="device-icon" aria-hidden="true">⇄</span>
+            <span><strong>透传测试</strong><small>原始字节 / 回环自测</small></span>
+          </button>
+        </div>
+      </section>
+
+      <section class="panel sidebar-panel" data-panel="tools">
+        <div class="panel-heading">
+          <h2>工具</h2>
+          <button type="button" class="icon-button collapse-toggle" aria-expanded="true" aria-label="折叠"
+            title="折叠">▾</button>
+        </div>
+        <div class="panel-body nav-list">
+          <button class="device-item" type="button" data-route="log">
+            <span class="device-icon" aria-hidden="true">≡</span>
+            <span><strong>收发日志</strong><small>HEX / 文本 / 导出</small></span>
+          </button>
+          <button class="device-item" type="button" data-route="charts">
+            <span class="device-icon" aria-hidden="true">∿</span>
+            <span><strong>曲线监测</strong><small>速率 / 温度 / RSSI</small></span>
+          </button>
+          <button class="device-item" type="button" data-route="cmds">
+            <span class="device-icon" aria-hidden="true">▦</span>
+            <span><strong>命令参考</strong><small>构造器 / 应答格式</small></span>
+          </button>
+          <button class="device-item" type="button" data-route="docs">
+            <span class="device-icon" aria-hidden="true">?</span>
+            <span><strong>协议手册</strong><small>帧格式 / 错误码</small></span>
+          </button>
+          <button class="device-item" type="button" data-route="api">
+            <span class="device-icon" aria-hidden="true">⌘</span>
+            <span><strong>AI 接口</strong><small>window.C3 / HTTP 桥</small></span>
+          </button>
+        </div>
+      </section>
+
+      <section class="panel sidebar-panel" data-panel="transport">
+        <div class="panel-heading">
+          <div class="panel-title">
+            <h2>连接参数</h2>
+            <span id="linkState" class="status-dot" data-state="off">未连接</span>
+          </div>
+          <button type="button" class="icon-button collapse-toggle" aria-expanded="true" aria-label="折叠"
+            title="折叠">▾</button>
+        </div>
+        <div class="panel-body">
+          <label class="field">
+            <span>传输方式</span>
+            <select id="transportSelect">
+              <option value="sim">内置模拟器（无硬件）</option>
+              <option value="serial">Web Serial 串口</option>
+            </select>
+          </label>
+          <div class="transport-fields" id="transportFields"></div>
+          <button id="portOpenButton" class="ghost-button wide" type="button">打开连接</button>
+          <p class="hint" id="transportHint">Web Serial 需 Chrome / Edge 桌面版；模拟器内置一台 v1.0 固件，可直接体验全部功能。</p>
+        </div>
+      </section>
+    </aside>
+
+    <main id="mainContent" class="workspace" tabindex="-1">
+      <header class="workspace-heading">
+        <nav class="workspace-breadcrumb" aria-label="当前位置">
+          <button type="button" data-route="home"><span aria-hidden="true">←</span> 概览</button>
+          <span aria-hidden="true">/</span>
+          <span id="workspaceCategory">工作台</span>
+        </nav>
+        <div class="workspace-title-row">
+          <div>
+            <h1 id="workspaceTitle">概览</h1>
+            <p id="workspaceDescription">设备状态、输出去向与彩灯。</p>
+          </div>
+          <span id="workspaceBadge" class="workspace-badge">未连接</span>
+        </div>
+      </header>
+
+      <div id="pageMount" class="page-mount"></div>
+    </main>
+
+    <footer class="site-footer" aria-label="站点信息">
+      <p>
+        <span>C3Link 调试助手 v1.0.0</span>
+        <span class="sep">·</span>
+        <span>设备协议 v1.0</span>
+        <span class="sep">·</span>
+        <span>本地运行，不上传任何数据</span>
+        <span class="sep">·</span>
+        <span id="footerClock">--:--:--</span>
+      </p>
+    </footer>
+  </div>
+
+  <div id="toastHost" class="toast-host" aria-live="polite"></div>
+
+  <script src="assets/js/util.js"></script>
+  <script src="assets/js/protocol.js"></script>
+  <script src="assets/js/charts.js"></script>
+  <script src="assets/js/transport.js"></script>
+  <script src="assets/js/app.js"></script>
+  <script src="assets/js/ai.js"></script>
+</body>
+
+</html>

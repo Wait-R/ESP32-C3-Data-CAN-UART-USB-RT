@@ -1,0 +1,53 @@
+# ESP32-C3 数据收发器 —— 项目级配置
+#
+# 目标芯片用 `idf.py set-target esp32c3` 设定。
+# （CONFIG_IDF_TARGET* 是 set-target 生成的推导项，手写进这里会被忽略，
+#   真正生效的是 CMake 里的 IDF_TARGET，见 CMakeLists.txt。）
+# 下面每一项都在《需求规格说明书_V1.0》§4 / §8 里有对应理由。
+
+# ---- 系统 ----
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+
+# ---- FreeRTOS ----
+# 1000 Hz：UART 切帧要按"空闲 3.5 字符"判，tick 粒度粗了会误切（§3.1）
+CONFIG_FREERTOS_HZ=1000
+CONFIG_FREERTOS_USE_TRACE_FACILITY=n
+
+# ---- 日志 ----
+# 使用期间不许输出任何日志：USB 端点要全给数据，控制台放 UART0（§0 N6、§3.3）
+CONFIG_LOG_DEFAULT_LEVEL_NONE=y
+CONFIG_LOG_DYNAMIC_LEVEL_CONTROL=
+
+# ---- 控制台 ----
+# 走 UART0（TP4/TP1），USB-Serial-JTAG 端点留给数据通道
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_NUM=0
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+
+# ---- 看门狗 ----
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=5
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=n
+
+# ---- Flash ----
+# 模组是 4 MB（§1）；DIO 80 MHz，与出厂一致
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+# ---- 主任务 ----
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
+
+# ---- Wi-Fi ----
+# 只做 ESP-NOW，不连 AP；静态/动态缓冲都按默认即可
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+# 省电必须关（§4.6），上电后还会再调一次 esp_wifi_set_ps(WIFI_PS_NONE)
+CONFIG_ESP_WIFI_SLP_IRAM_OPT=n
+
+# ---- ADC ----
+# NTC 用 ADC1 oneshot + curve fitting 校准（§6.2）
+CONFIG_ADC_ONESHOT_CTRL_FUNC_IN_IRAM=y
+CONFIG_ADC_CAL_EFUSE_TP_ENABLE=y
+CONFIG_ADC_CAL_EFUSE_VREF_ENABLE=y
+CONFIG_ADC_CAL_LUT_ENABLE=y

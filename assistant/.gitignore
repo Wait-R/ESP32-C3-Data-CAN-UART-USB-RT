@@ -1,0 +1,86 @@
+# ── 本分支（assistant）：调试助手静态站点 ─────────────────────────
+# 站点根目录 = 仓库根目录，六个 JS 与 styles.css 是唯一需要入库的产物。
+# 本项目零依赖、无构建步骤，所以这里的忽略项主要防误提交。
+
+# ── 1. 依赖与包管理器（本项目不需要，出现即为误操作） ──────────────
+node_modules/
+package-lock.json
+pnpm-lock.yaml
+yarn.lock
+.pnpm-store/
+.npm/
+
+# ── 2. 构建产物与缓存（本项目无构建，防误加） ──────────────────────
+dist/
+build/
+out/
+.cache/
+.parcel-cache/
+.tmp/
+temp/
+
+# ── 3. 编辑器与 IDE ────────────────────────────────────────────────
+.vscode/*
+!.vscode/settings.json
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+*.code-workspace
+
+# ── 4. 操作系统噪声 ────────────────────────────────────────────────
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# ── 5. 日志与临时文件 ──────────────────────────────────────────────
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+*.pid
+npm-debug.log*
+yarn-error.log*
+
+# ── 6. 测试与覆盖率产物 ────────────────────────────────────────────
+coverage/
+.nyc_output/
+TestResults/
+*.lcov
+junit*.xml
+
+# ── 7. 自检脚本与截图（依赖本机绝对路径，不入库） ──────────────────
+# _selfcheck 里的 run.cjs / run-e2e.cjs 硬编码了浏览器安装位置与
+# 工作区绝对路径，换机器就跑不起来，因此整套不进仓库。
+_selfcheck/
+_selfcheck*/
+screenshots/
+*.spec.png
+*.shot.png
+
+# ── 8. 本机私有与凭据 ──────────────────────────────────────────────
+*.local
+private/
+_local/
+secrets.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# ── 9. 大体积二进制与文档（如有需要请放 release 或 main 分支 docs） ──
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.tgz
+*.docx
+*.xlsx
+*.pdf
