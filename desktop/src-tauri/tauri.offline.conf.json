@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "windows": {
+      "webviewInstallMode": { "type": "offlineInstaller", "silent": true },
+      "nsis": { "compression": "none" }
+    }
+  }
+}
