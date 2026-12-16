@@ -323,7 +323,8 @@ void radio_tick(void)
     }
     if (pair_tick() || g.pair.trial || !g.nv.bound)
         return;
-    auto_rate();
+    if (!g.pair.provisional)
+        auto_rate();
     if (g.reply_n) {
         if (air(RESPONSE, g.reply_id, g.reply, g.reply_n))
             g.reply_n = 0;

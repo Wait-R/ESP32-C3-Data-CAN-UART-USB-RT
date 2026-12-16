@@ -69,9 +69,9 @@ static bool decode(C3Config *c, const uint8_t *p)
  *
  * 前 52 字节为当前配置的线格式（保留字节填 0）；随后 88 字节为状态：
  * 本端 MAC(6)、绑定对端 MAC(6，未绑定为 0)、标志字节（bit0=链路已连接且
- * 同步，bit1=正在寻找配对，bit2=告警或 NTC 故障，bit3=过温，bit4=已设
+ * 同步，bit1=正在发现或握手，bit2=告警或 NTC 故障，bit3=过温，bit4=已设
  * 口令，bit5=当前配置主机端口为 USB）、RSSI（int8）、当前温度（小端 int16）、
- * 最高温度（小端 uint16）、协议头 0x20 与修订 0、开机秒数、rx/tx 字节数、
+ * 最高温度（小端 int16）、固件版本 0x20 与修订号、开机秒数、rx/tx 字节数、
  * drops/retries/errors/disconnects 统计，最后是 40 字节事件历史。
  */
 static void snapshot(uint8_t *p)
@@ -100,7 +100,7 @@ static void snapshot(uint8_t *p)
     memcpy(p, g.mac, 6);
     if (g.nv.bound)
         memcpy(p + 6, g.nv.peer, 6);
-    p[12] = (g.linked && g.synced) | (g.pair.seeking << 1) | ((g.alarm || g.sensor) << 2) |
+    p[12] = (g.linked && g.synced) | ((g.pair.seeking || g.pair.stage) << 1) | ((g.alarm || g.sensor) << 2) |
             (g.hot << 3) | (g.nv.locked << 4);
     if (g.port == C3_USB)
         p[12] |= 32;
@@ -108,6 +108,7 @@ static void snapshot(uint8_t *p)
     wr16(p + 14, g.temp);
     wr16(p + 16, g.stats.peak);
     p[18] = 0x20;
+    p[19] = 1;
     wr32(p + 20, age(g.boot) / 1000);
     wr32(p + 24, g.rx);
     wr32(p + 28, g.tx);

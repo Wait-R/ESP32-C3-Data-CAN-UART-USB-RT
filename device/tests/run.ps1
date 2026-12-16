@@ -5,6 +5,13 @@ New-Item -ItemType Directory -Force -Path $build | Out-Null
 $bin = Join-Path $build 'nodes.exe'
 $core = Join-Path $root 'device/main/core'
 $files = (Get-ChildItem -LiteralPath $core -Filter '*.c').FullName
+$peerBin = Join-Path $build 'radio-peer-test.exe'
+$main = Join-Path $root 'device/main'
+$stubs = Join-Path $PSScriptRoot 'stubs'
+gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$stubs" "-I$main" (Join-Path $PSScriptRoot 'radio_peer.c') (Join-Path $main 'radio_peer.c') -o $peerBin
+if ($LASTEXITCODE) { throw 'ESP-NOW adapter test build failed' }
+& $peerBin
+if ($LASTEXITCODE) { throw 'ESP-NOW adapter tests failed' }
 gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot 'nodes.c') $files -o $bin
 if ($LASTEXITCODE) { throw 'C test build failed' }
 & $bin

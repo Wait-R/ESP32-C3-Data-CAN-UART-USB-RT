@@ -15,19 +15,14 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_now.h"
-#include "esp_random.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-/** @brief 无线固定信道与接收队列槽数。 */
-enum { CHANNEL = 6, RX_SLOTS = 8 };
+/** @brief 接收队列槽数。 */
+enum { RX_SLOTS = 8 };
 /** @brief ESP-NOW 广播地址。 */
 static const uint8_t all[ESP_NOW_ETH_ALEN] = {255, 255, 255, 255, 255, 255};
-/** @brief 当前单播对端配置；bound 为 true 时有效。 */
-static esp_now_peer_info_t remote;
-/** @brief 是否已经注册单播对端。 */
-static bool bound;
 /** @brief 消费这些队列和回调结果的主任务句柄。 */
 static TaskHandle_t consumer;
 /** @brief 最近一次异步发送结果：0 未完成，1 成功，-1 失败。 */
@@ -116,28 +111,10 @@ void radio_poll(void)
 }
 
 /**
- * @brief 设置指定对端的 ESP-NOW 速率档位。
- * @param mac 对端 MAC。
- * @param rate 1=12 Mbps（11g），2=6 Mbps（11g），3=Long Range 250 kbps。
- * @return 驱动接受该速率配置时返回 true。
- */
-static bool set_rate(const uint8_t *mac, unsigned rate)
-{
-    esp_now_rate_config_t config = {.phymode = WIFI_PHY_MODE_11G, .rate = WIFI_PHY_RATE_6M};
-    if (rate == 1) {
-        config.rate = WIFI_PHY_RATE_12M;
-    } else if (rate == 3) {
-        config.phymode = WIFI_PHY_MODE_LR;
-        config.rate = WIFI_PHY_RATE_LORA_250K;
-    }
-    return esp_now_set_peer_rate_config(mac, &config) == ESP_OK;
-}
-
-/**
  * @brief 初始化 Wi-Fi STA 和 ESP-NOW。
  *
  * 配置不持久化 Wi-Fi 参数、固定信道 6、关闭省电、开启 11b/g/n/LR 协议，
- * 生成随机 PMK 并添加广播对端。广播对端尽量设置远距离速率，驱动不支持
+ * 添加广播对端。广播对端尽量设置远距离速率，驱动不支持
  * 时忽略失败，仍可在默认速率下完成发现。最后注册收发回调并输出站点 MAC。
  * @param mac 输出 6 字节站点 MAC。
  */
@@ -157,73 +134,14 @@ void radio_init(uint8_t mac[6])
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_IF_STA, mac));
     ESP_ERROR_CHECK(esp_now_init());
-    uint8_t pmk[ESP_NOW_KEY_LEN];
-    esp_fill_random(pmk, sizeof pmk);
-    ESP_ERROR_CHECK(esp_now_set_pmk(pmk));
 
     esp_now_peer_info_t group = {.ifidx = WIFI_IF_STA, .channel = CHANNEL};
     memcpy(group.peer_addr, all, 6);
     ESP_ERROR_CHECK(esp_now_add_peer(&group));
     // A driver that does not accept the LR override can still discover peers at its default rate.
-    set_rate(all, 3);
+    radio_set_rate(all, 3);
     ESP_ERROR_CHECK(esp_now_register_recv_cb(received));
     ESP_ERROR_CHECK(esp_now_register_send_cb(sent));
-}
-
-/**
- * @brief 配置或清除唯一单播对端。
- *
- * peer 为 NULL 时删除已注册的单播对端。peer 非空时拒绝组播 MAC 以及
- * enc=true 却没有密钥的调用。相同地址仅在加密状态或密钥变化时才调用
- * mod_peer 更新条目，否则仅调整速率；任何一步失败都回滚到原配置。速率
- * 设置失败会退回均衡档（2），两者都失败才报错。
- * @param peer 对端 6 字节 MAC，或 NULL。
- * @param lmk 16 字节 ESP-NOW 密钥。
- * @param enc 是否加密。
- * @param rate 1=高速，2=均衡，3=远距离。
- * @return 配置成功返回 true。
- */
-bool radio_configure(const uint8_t *peer, const uint8_t *lmk, bool enc, unsigned rate)
-{
-    if (!peer) {
-        if (bound && esp_now_del_peer(remote.peer_addr) != ESP_OK) {
-            return false;
-        }
-        bound = false;
-        memset(&remote, 0, sizeof remote);
-        return true;
-    }
-    if ((peer[0] & 1) || (enc && !lmk)) {
-        return false;
-    }
-    esp_now_peer_info_t next = {.ifidx = WIFI_IF_STA, .channel = CHANNEL, .encrypt = enc};
-    memcpy(next.peer_addr, peer, 6);
-    if (enc) {
-        memcpy(next.lmk, lmk, sizeof next.lmk);
-    }
-
-    // A pure rate change must not recreate the encrypted peer.
-    bool same = bound && !memcmp(peer, remote.peer_addr, 6);
-    bool change = same && (enc != remote.encrypt || memcmp(next.lmk, remote.lmk, sizeof next.lmk));
-    if ((!same && esp_now_add_peer(&next) != ESP_OK)
-        || (change && esp_now_mod_peer(&next) != ESP_OK)) {
-        return false;
-    }
-    if (!set_rate(peer, rate) && !set_rate(peer, 2)) {
-        if (!same) {
-            esp_now_del_peer(peer);
-        } else if (change) {
-            esp_now_mod_peer(&remote);
-        }
-        return false;
-    }
-    if (bound && !same && esp_now_del_peer(remote.peer_addr) != ESP_OK) {
-        esp_now_del_peer(peer);
-        return false;
-    }
-    remote = next;
-    bound = true;
-    return true;
 }
 
 /**
@@ -235,8 +153,9 @@ bool radio_configure(const uint8_t *peer, const uint8_t *lmk, bool enc, unsigned
  */
 bool radio_send(const uint8_t *data, size_t size, bool broadcast)
 {
-    if ((!broadcast && !bound) || size < 4 || size > C3_MTU || broadcast != (data[3] >= 0x80)) {
+    const uint8_t *address = broadcast ? all : radio_peer_address();
+    if (!address || size < 4 || size > C3_MTU || broadcast != (data[3] >= 0x80)) {
         return false;
     }
-    return esp_now_send(broadcast ? all : remote.peer_addr, data, size) == ESP_OK;
+    return esp_now_send(address, data, size) == ESP_OK;
 }

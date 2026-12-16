@@ -8,6 +8,7 @@
 #pragma once
 #include "c3.h"
 #include "esp_timer.h"
+#include "radio_peer.h"
 
 /**
  * @brief 读取系统单调毫秒时钟。
@@ -26,21 +27,12 @@ void board_poll(uint32_t now);
 void board_led(uint8_t r, uint8_t g, uint8_t b);
 
 /**
- * @brief 初始化 Wi-Fi STA、ESP-NOW、随机 PMK 和广播发现对端。
+ * @brief 初始化 Wi-Fi STA、ESP-NOW 和广播发现对端。
  * @param mac 输出本机 6 字节站点 MAC。
  */
 void radio_init(uint8_t mac[6]);
 /** @brief 在主任务中取出无线发送结果、溢出计数和接收队列并送入核心。 */
 void radio_poll(void);
-/**
- * @brief 配置唯一单播对端及速率；peer 为 NULL 时删除单播对端。
- * @param peer 对端 MAC；NULL 表示解除绑定。
- * @param lmk 16 字节 ESP-NOW 密钥；enc=false 时可忽略。
- * @param enc 是否启用单播加密。
- * @param rate 速率档位 1=高速，2=均衡，3=远距离。
- * @return 配置成功返回 true。
- */
-bool radio_configure(const uint8_t *peer, const uint8_t *lmk, bool enc, unsigned rate);
 /**
  * @brief 提交一帧 ESP-NOW 报文；需满足广播类型与长度约束。
  * @return esp_now_send 成功入队返回 true，实际结果由发送回调异步通知。

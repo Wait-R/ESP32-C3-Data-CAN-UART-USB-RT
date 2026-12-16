@@ -46,10 +46,9 @@ static bool derive(const uint8_t *pub)
  * 只改内存中的 g.nv：置 bound、复制对端 MAC 和 LMK，并强制新链路启用
  * 加密（即使配置原先关闭）。保存 previous 和 old_enc 供超时回滚，置
  * provisional=true 和 30 秒提交期限；清空链路状态、seen、试连标志，更新
- * 本端代次并清队列，然后按临时密钥配置无线。
- * @return 当前实现总是成功（radio 配置失败会由 configure_radio 置故障）。
+ * 本端代次并清队列。保留已经装好的试连密钥和远距离速率直到同步成功。
  */
-static bool bind_peer(void)
+static void bind_peer(void)
 {
     Settings next = g.nv;
     next.bound = true;
@@ -69,8 +68,6 @@ static bool bind_peer(void)
     g.pair.until = g.now + 30000;
     g.running_enc = true;
     purge(true);
-    configure_radio();
-    return true;
 }
 
 /**
@@ -99,17 +96,14 @@ void disconnect_peer(void)
 /**
  * @brief 发起一次配对发现。
  *
- * 试连临时绑定尚未提交（provisional）时拒绝开始新配对。若上次试连只配置
- * 了无线但尚未 bind_peer，则先按当前设置恢复无线硬件。随后重置配对上下文：
+ * 已主动寻找或正在握手时，重复操作不会更换本端挑战。空闲时重置配对上下文：
  * 记录开始时间、随机奇数挑战、seeking=true，并把最近发送时间设为 500 ms
  * 前以便下个 tick 立即广播。
  */
 void pair_start(void)
 {
-    if (g.pair.provisional)
+    if (g.pair.seeking || g.pair.stage)
         return;
-    if (g.pair.trial)
-        configure_radio();
     g.pair = (Pairing){.since = g.now, .last = g.now - 500, .nonce = g.h->random() | 1, .seeking = true};
 }
 
@@ -168,9 +162,8 @@ static bool send_stage(unsigned k)
  *   proof 前 10 字节后进入 COMMIT；COMMIT 在 PROOF/ACCEPT 阶段验证
  *   proof[10..19]，首次以临时 LMK 配置加密单播对端（远距离档）后进入
  *   ACCEPT；ACCEPT 在 COMMIT 阶段验证 proof[20..29] 并配置临时无线，
- *   进入 TRIAL；TRIAL 在 ACCEPT/TRIAL_OK 阶段首次调用 bind_peer()，成功则
- *   进入 TRIAL_OK（重复帧只刷新时间），失败则留在原阶段；TRIAL_OK 在
- *   TRIAL 阶段调用 bind_peer()，成功时进入 TRIAL_OK。
+ *   进入 TRIAL；TRIAL 在 ACCEPT 阶段安装临时绑定并进入 TRIAL_OK，重复帧
+ *   只刷新回复时间。发起方在 TRIAL 阶段收到 TRIAL_OK 后安装临时绑定。
  *
  * 任一长度、确认值、密钥派生或无线配置失败都直接忽略该帧或停留在原阶段。
  */
@@ -178,7 +171,21 @@ void pair_rx(const uint8_t *mac, unsigned k, const uint8_t *p, unsigned n)
 {
     Pairing *a = &g.pair;
     if (k == DISCOVER) {
-        if (n != 4 || a->stage || (g.nv.bound && !a->seeking))
+        if (n != 4 || (g.nv.bound && !a->seeking))
+            return;
+        // A late button press on the selected peer can change its challenge
+        // before it receives our first INVITE. Re-elect roles without extending
+        // the original deadline or accepting a switch to a different peer.
+        if (a->stage == INVITE && !memcmp(mac, a->peer, 6) && rd32(p) != a->other) {
+            a->stage = 0;
+            a->initiator = false;
+            a->count = 1;
+            memcpy(a->mac[0], mac, 6);
+            a->active[0] = 1;
+            a->challenge[0] = rd32(p);
+            a->last = g.now - 500;
+        }
+        if (a->stage)
             return;
         if (!a->nonce) {
             a->nonce = g.h->random() | 1;
@@ -242,13 +249,13 @@ void pair_rx(const uint8_t *mac, unsigned k, const uint8_t *p, unsigned n)
         a->stage = TRIAL;
         a->last = g.now - 500;
     } else if (k == TRIAL && n == 14 && (a->stage == ACCEPT || a->stage == TRIAL_OK)) {
-        if (a->stage == ACCEPT && !bind_peer())
-            return;
+        if (a->stage == ACCEPT)
+            bind_peer();
         a->stage = TRIAL_OK;
         a->last = g.now - 500;
     } else if (k == TRIAL_OK && a->stage == TRIAL && n == 14) {
-        if (bind_peer())
-            a->stage = TRIAL_OK;
+        bind_peer();
+        a->stage = TRIAL_OK;
     }
 }
 
@@ -283,6 +290,7 @@ bool pair_tick(void)
             if (persist(&g.nv)) {
                 event(BOUND);
                 memset(a, 0, sizeof *a);
+                configure_radio();
                 return false;
             }
             a->until = g.now;

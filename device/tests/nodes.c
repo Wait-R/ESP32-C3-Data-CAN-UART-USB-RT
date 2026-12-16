@@ -480,6 +480,98 @@ static void failure(void)
     assert(!B.n);
     puts("PASS association timeout rolls back, realtime drops stale data");
 }
+static void fresh_pair(void)
+{
+    memset(bank, 0, sizeof bank);
+    memset(&g, 0, sizeof g);
+    online = 2;
+    blackhole = drop_kind = 0;
+    disconnected = false;
+    boot(0);
+    boot(1);
+    pick(0);
+}
+static void check_binding(void)
+{
+    for (unsigned i = 0; i < 2; i++) {
+        const Sim *s = &bank[i];
+        const Node *n = &s->node;
+        assert(n->linked && n->synced && n->nv.bound);
+        assert(!n->pair.seeking && !n->pair.stage && !n->pair.trial && !n->pair.provisional);
+        assert(!memcmp(n->nv.peer, bank[1 - i].node.mac, 6));
+        assert(s->bound && s->enc && !memcmp(s->key, n->nv.lmk, sizeof s->key));
+        assert(s->nv_len[0] == sizeof(Settings));
+        assert(!memcmp(s->nv[0], &n->nv, sizeof(Settings)));
+    }
+    assert(!memcmp(A.node.nv.lmk, B.node.nv.lmk, sizeof A.node.nv.lmk));
+}
+static void usb_pairing(void)
+{
+    enum { FLAGS = 15 + CFG + 12 };
+    fresh_pair();
+    enter();
+    cmd(PAIR, NULL, 0, 0);
+    cmd(READ, NULL, 0, 0);
+    assert(A.n == 19 + SNAP && (A.data[FLAGS] & 3) == 2);
+    run(3600);
+    check_binding();
+    assert(g.host && B.node.guest);
+    cmd(READ, NULL, 0, 0);
+    assert(A.n == 19 + 2 * SNAP);
+    assert((A.data[FLAGS] & 3) == 1 && (A.data[FLAGS + SNAP] & 3) == 1);
+    assert(!memcmp(A.data + 15 + CFG + SNAP, B.node.mac, 6));
+    leave();
+    assert(!B.node.guest);
+    boot(0);
+    boot(1);
+    run(1200);
+    check_binding();
+    puts("PASS USB pairing, two-end read while paused, NVS commit and reconnect after restart");
+
+    // Read the passive side before it is a guest. Hold the handshake at PROOF.
+    fresh_pair();
+    enter();
+    blackhole = PROOF;
+    pick(1);
+    c3_key(false, 100, now);
+    run(2000);
+    assert(g.host && !g.pair.seeking && g.pair.stage == PROOF);
+    cmd(READ, NULL, 0, 0);
+    assert(A.n == 19 + SNAP && (A.data[FLAGS] & 3) == 2);
+    assert(!A.nv_len[0] && !B.nv_len[0]);
+    for (unsigned i = 0; i < 2; i++) {
+        pick(i);
+        const uint32_t nonce = g.pair.nonce, other = g.pair.other;
+        const unsigned stage = g.pair.stage;
+        assert(stage == (i ? INVITE : PROOF));
+        c3_key(false, 100, now);
+        assert(g.pair.stage == stage && g.pair.nonce == nonce && g.pair.other == other);
+    }
+    blackhole = 0;
+    run(2000);
+    check_binding();
+    leave();
+    puts("PASS passive pairing status, repeated short presses preserve the active handshake");
+}
+static void staggered_pairing(void)
+{
+    for (unsigned first = 0; first < 2; first++) {
+        fresh_pair();
+        pick(first);
+        drop_kind = INVITE;
+        c3_key(false, 100, now);
+        // Release the other button after the first lost invitation but before its retry.
+        for (unsigned i = 0; i < 60 && drop_kind; i++)
+            run(50);
+        assert(!drop_kind && bank[first].node.pair.stage == INVITE);
+        pick(1 - first);
+        assert(!g.pair.stage && !g.pair.seeking);
+        c3_key(false, 100, now);
+        run(4000);
+        check_binding();
+    }
+    puts("PASS lost first INVITE and staggered buttons in both MAC orders");
+}
 static void choices(void)
 {
     memset(bank, 0, sizeof bank);
@@ -566,6 +658,8 @@ int main(int argc, char **argv)
     heat();
     paths();
     failure();
+    usb_pairing();
+    staggered_pairing();
     choices();
     return 0;
 }
