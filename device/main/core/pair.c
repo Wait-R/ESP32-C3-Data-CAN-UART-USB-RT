@@ -100,11 +100,15 @@ void disconnect_peer(void)
  * 记录开始时间、随机奇数挑战、seeking=true，并把最近发送时间设为 500 ms
  * 前以便下个 tick 立即广播。
  */
-void pair_start(void)
+bool pair_start(void)
 {
     if (g.pair.seeking || g.pair.stage)
-        return;
+        return true;
+    if (!wake_radio())
+        return false;
+    g.radio_sleep_at = g.now;
     g.pair = (Pairing){.since = g.now, .last = g.now - 500, .nonce = g.h->random() | 1, .seeking = true};
+    return true;
 }
 
 /**
@@ -290,6 +294,9 @@ bool pair_tick(void)
             if (persist(&g.nv)) {
                 event(BOUND);
                 memset(a, 0, sizeof *a);
+                // The other end may still need our echo of its epoch before committing.
+                if (g.standalone)
+                    g.radio_sleep_at = g.now + 900;
                 configure_radio();
                 return false;
             }

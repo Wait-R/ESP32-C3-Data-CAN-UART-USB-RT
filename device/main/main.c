@@ -131,7 +131,7 @@ static const C3Hal hal = {
     .load = load, .save = save, .digest = digest, .pubkey = public_key, .shared = shared,
     .apply = wired_apply, .write = wired_write, .can = wired_can, .flush = wired_flush,
     .radio = radio_configure, .send = radio_send, .led = board_led,
-    .random = esp_random, .reboot = esp_restart,
+    .random = esp_random, .reboot = esp_restart, .radio_power = radio_power,
 };
 
 /**

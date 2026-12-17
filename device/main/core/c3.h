@@ -92,6 +92,8 @@ typedef struct {
     bool (*pubkey)(uint8_t pub[65]);
     /** @brief 与对端 65 字节公钥做 ECDH，输出 32 字节共享秘密。 */
     bool (*shared)(const uint8_t pub[65], uint8_t secret[32]);
+    /** @brief 启停 Wi-Fi 和 ESP-NOW。重新启动后需要重新安装绑定对端。 */
+    bool (*radio_power)(bool enabled);
 } C3Hal;
 
 /**
@@ -163,6 +165,13 @@ void c3_temperature(int mv, uint32_t now);
  * @param now 当前毫秒时间戳。
  */
 void c3_fault(unsigned drops, unsigned errors, uint32_t now);
+
+/** CAN 驱动按类别汇总中断，交给主循环记录。顺序对应事件 19～25。 */
+typedef enum {
+    C3_CAN_NO_ACK, C3_CAN_BIT_ERROR, C3_CAN_FRAME_ERROR, C3_CAN_BUS_OFF,
+    C3_CAN_ARB_LOST, C3_CAN_START_ERROR, C3_CAN_TX_ERROR, C3_CAN_OTHER
+} C3CanFault;
+void c3_can_fault(C3CanFault kind, unsigned count, uint32_t now);
 /**
  * @brief 通知 USB 主机断开；若当前正通过 USB 进行配置则退出配置会话。
  * @param now 当前毫秒时间戳。

@@ -100,15 +100,16 @@ static void snapshot(uint8_t *p)
     memcpy(p, g.mac, 6);
     if (g.nv.bound)
         memcpy(p + 6, g.nv.peer, 6);
-    p[12] = (g.linked && g.synced) | ((g.pair.seeking || g.pair.stage) << 1) | ((g.alarm || g.sensor) << 2) |
+    p[12] = (!g.standalone && g.linked && g.synced) | ((g.pair.seeking || g.pair.stage) << 1) | ((g.alarm || g.sensor) << 2) |
             (g.hot << 3) | (g.nv.locked << 4);
     if (g.port == C3_USB)
         p[12] |= 32;
+    p[12] |= 0x80 | (g.radio_on ? 0x40 : 0);
     p[13] = g.rssi;
     wr16(p + 14, g.temp);
     wr16(p + 16, g.stats.peak);
     p[18] = 0x20;
-    p[19] = 1;
+    p[19] = 2;
     wr32(p + 20, age(g.boot) / 1000);
     wr32(p + 24, g.rx);
     wr32(p + 28, g.tx);
@@ -369,7 +370,7 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
     else {
         switch (k) {
         case READ:
-            if (g.nv.bound && g.linked) {
+            if (!g.standalone && g.nv.bound && g.linked) {
                 g.last_host = g.now;
                 begin_rpc(k, id, NULL, 0);
                 return;
@@ -397,7 +398,7 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
                     code = 9;
                     break;
                 }
-                if (!g.linked) {
+                if (g.standalone || !g.linked) {
                     code = 4;
                     break;
                 }
@@ -412,7 +413,8 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
             leave_config();
             break;
         case PAIR:
-            pair_start();
+            if (!pair_start())
+                code = 5;
             break;
         case UNPAIR:
             disconnect_peer();
@@ -466,7 +468,7 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
                 code = 1;
                 break;
             }
-            if (!g.linked || !g.synced || g.hot || g.remote_hot) {
+            if (g.standalone || !g.linked || !g.synced || g.hot || g.remote_hot) {
                 code = 4;
                 break;
             }

@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "esp_event.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_now.h"
 #include "esp_wifi.h"
@@ -29,6 +30,7 @@ static TaskHandle_t consumer;
 static atomic_int completion;
 /** @brief 环形队列单调计数：written 由 Wi-Fi 回调推进，taken 由主任务推进。 */
 static atomic_uint written, taken, overflows;
+static bool wifi_started, now_started;
 /** @brief Wi-Fi 回调到主任务的接收帧队列（槽位由 written 发布）。 */
 static struct {
     uint8_t address[6];
@@ -93,6 +95,8 @@ static void sent(const esp_now_send_info_t *info, esp_now_send_status_t status)
  */
 void radio_poll(void)
 {
+    if (!now_started)
+        return;
     int state = atomic_exchange(&completion, 0);
     if (state) {
         c3_sent(state > 0, clock_ms());
@@ -111,11 +115,7 @@ void radio_poll(void)
 }
 
 /**
- * @brief 初始化 Wi-Fi STA 和 ESP-NOW。
- *
- * 配置不持久化 Wi-Fi 参数、固定信道 6、关闭省电、开启 11b/g/n/LR 协议，
- * 添加广播对端。广播对端尽量设置远距离速率，驱动不支持
- * 时忽略失败，仍可在默认速率下完成发现。最后注册收发回调并输出站点 MAC。
+ * @brief 只初始化一次驱动和事件循环，待核心读取 NVS 后再决定是否启动 STA。
  * @param mac 输出 6 字节站点 MAC。
  */
 void radio_init(uint8_t mac[6])
@@ -127,21 +127,58 @@ void radio_init(uint8_t mac[6])
     ESP_ERROR_CHECK(esp_wifi_init(&config));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_channel(CHANNEL, WIFI_SECOND_CHAN_NONE));
-    ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_STA,
-                    WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR));
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_IF_STA, mac));
-    ESP_ERROR_CHECK(esp_now_init());
+    ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
+}
+
+static bool stop_radio(void)
+{
+    if (now_started) {
+        esp_now_unregister_recv_cb();
+        esp_now_unregister_send_cb();
+        if (esp_now_deinit() != ESP_OK)
+            return false;
+        now_started = false;
+        radio_peer_reset();
+    }
+    if (wifi_started && esp_wifi_stop() != ESP_OK)
+        return false;
+    wifi_started = false;
+    atomic_store(&completion, 0);
+    atomic_store(&written, 0);
+    atomic_store(&taken, 0);
+    atomic_store(&overflows, 0);
+    return true;
+}
+
+bool radio_power(bool enabled)
+{
+    if (!enabled)
+        return stop_radio();
+    if (now_started)
+        return true;
+    if (!wifi_started && esp_wifi_start() != ESP_OK)
+        return false;
+    wifi_started = true;
+    // Channel and ESP-NOW peer registrations do not survive a stop/start.
+    if (esp_wifi_set_channel(CHANNEL, WIFI_SECOND_CHAN_NONE) != ESP_OK ||
+        esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G |
+                                           WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR) != ESP_OK ||
+        esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK || esp_now_init() != ESP_OK)
+        goto fail;
+    now_started = true;
 
     esp_now_peer_info_t group = {.ifidx = WIFI_IF_STA, .channel = CHANNEL};
     memcpy(group.peer_addr, all, 6);
-    ESP_ERROR_CHECK(esp_now_add_peer(&group));
+    if (esp_now_add_peer(&group) != ESP_OK)
+        goto fail;
     // A driver that does not accept the LR override can still discover peers at its default rate.
     radio_set_rate(all, 3);
-    ESP_ERROR_CHECK(esp_now_register_recv_cb(received));
-    ESP_ERROR_CHECK(esp_now_register_send_cb(sent));
+    if (esp_now_register_recv_cb(received) != ESP_OK || esp_now_register_send_cb(sent) != ESP_OK)
+        goto fail;
+    return true;
+fail:
+    stop_radio();
+    return false;
 }
 
 /**
@@ -154,7 +191,7 @@ void radio_init(uint8_t mac[6])
 bool radio_send(const uint8_t *data, size_t size, bool broadcast)
 {
     const uint8_t *address = broadcast ? all : radio_peer_address();
-    if (!address || size < 4 || size > C3_MTU || broadcast != (data[3] >= 0x80)) {
+    if (!now_started || !address || size < 4 || size > C3_MTU || broadcast != (data[3] >= 0x80)) {
         return false;
     }
     return esp_now_send(address, data, size) == ESP_OK;

@@ -37,8 +37,34 @@ static C3Config current;
 static twai_node_handle_t bus;
 static atomic_bool transmitting;
 static atomic_uint bus_drops;
-static uint32_t last_start, last_status, last_errors;
+static atomic_uint bus_faults[C3_CAN_OTHER + 1];
+static uint32_t last_start, last_status;
 static bool recovering;
+
+static bool IRAM_ATTR bus_error(twai_node_handle_t node, const twai_error_event_data_t *event, void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    twai_error_flags_t f = event->err_flags;
+    C3CanFault kind = f.arb_lost ? C3_CAN_ARB_LOST : f.ack_err ? C3_CAN_NO_ACK :
+                      f.bit_err ? C3_CAN_BIT_ERROR : (f.form_err || f.stuff_err) ? C3_CAN_FRAME_ERROR :
+                      C3_CAN_OTHER;
+    atomic_fetch_add(&bus_faults[kind], 1);
+    return false;
+}
+
+static void report_bus(uint32_t now)
+{
+    unsigned n = atomic_exchange(&bus_drops, 0);
+    if (n)
+        c3_fault(n, 1, now);
+    // 先记失败帧数，最后记控制器给出的具体原因。
+    for (int i = C3_CAN_OTHER; i >= 0; --i) {
+        unsigned count = atomic_exchange(&bus_faults[i], 0);
+        if (count)
+            c3_can_fault((C3CanFault)i, count, now);
+    }
+}
 
 /**
  * @brief TWAI 接收中断回调。
@@ -74,7 +100,7 @@ static bool IRAM_ATTR rx_done(twai_node_handle_t node, const twai_rx_done_event_
 /**
  * @brief TWAI 发送完成中断回调。
  *
- * 发送失败计入 bus_drops；无论成功失败都清除 transmitting 标志，让
+ * 发送失败单独计数；无论成功失败都清除 transmitting 标志，让
  * wired_can() 可以提交下一帧。返回 false 表示不需要任务切换。
  */
 static bool IRAM_ATTR tx_done(twai_node_handle_t node, const twai_tx_done_event_data_t *event, void *ctx)
@@ -82,7 +108,7 @@ static bool IRAM_ATTR tx_done(twai_node_handle_t node, const twai_tx_done_event_
     (void)node;
     (void)ctx;
     if (!event->is_tx_success) {
-        atomic_fetch_add(&bus_drops, 1);
+        atomic_fetch_add(&bus_faults[C3_CAN_TX_ERROR], 1);
     }
     atomic_store(&transmitting, false);
     return false;
@@ -114,6 +140,7 @@ static void stop_bus(void)
         // Merely disabling a node can resume its previous transmission when re-enabled.
         twai_node_disable(bus); // a bus-off node is already disabled
         ESP_ERROR_CHECK(twai_node_delete(bus));
+        report_bus(clock_ms());
         bus = NULL;
         recessive();
         atomic_store(&transmitting, false);
@@ -158,7 +185,7 @@ static bool set_bus_timing(void)
 /**
  * @brief 创建、配置并使能一个 TWAI 节点。
  *
- * 使用 APB 时钟、无限发送重试（fail_retry_cnt=-1）、深度 1 的发送队列；
+ * M06 单次发送，避免缺少 ACK 时旧报文持续占用总线。无线桥接沿用硬件重试。
  * 监听模式不接管 TX 引脚（由 recessive() 保持隐性）。任何一步失败都会
  * 调用 stop_bus() 清理并返回 false。
  * @param now 当前毫秒时间戳，用于记录启动与状态轮询时刻。
@@ -167,7 +194,6 @@ static bool start_bus(uint32_t now)
 {
     last_start = now;
     last_status = now;
-    last_errors = 0;
     recovering = false;
     twai_onchip_node_config_t config = {
         .io_cfg = {
@@ -175,18 +201,22 @@ static bool start_bus(uint32_t now)
             .bus_off_indicator = GPIO_NUM_NC, .quanta_clk_out = GPIO_NUM_NC,
         },
         .clk_src = TWAI_CLK_SRC_APB, .bit_timing.bitrate = current.can,
-        .fail_retry_cnt = -1, .tx_queue_depth = 1,
+        .fail_retry_cnt = current.mode == 6 ? 0 : -1, .tx_queue_depth = 1,
         .flags.enable_listen_only = current.listen,
     };
-    const twai_event_callbacks_t callbacks = {.on_rx_done = rx_done, .on_tx_done = tx_done};
+    const twai_event_callbacks_t callbacks = {
+        .on_rx_done = rx_done, .on_tx_done = tx_done, .on_error = bus_error,
+    };
     if (twai_new_node_onchip(&config, &bus) != ESP_OK) {
         bus = NULL;
         recessive();
+        c3_can_fault(C3_CAN_START_ERROR, 1, now);
         return false;
     }
     if (!set_bus_timing() || twai_node_register_event_callbacks(bus, &callbacks, NULL) != ESP_OK
         || twai_node_enable(bus) != ESP_OK) {
         stop_bus();
+        c3_can_fault(C3_CAN_START_ERROR, 1, now);
         return false;
     }
     return true;
@@ -224,18 +254,15 @@ bool wired_can(const C3Can *f)
 /**
  * @brief 维护 CAN 节点并读取接收帧。
  *
- * 每次调用先上报告省的中断丢弃计数。若当前配置不需要 CAN 或核心暂停则
+ * 每次调用先上报中断错误及丢弃计数。若当前配置不需要 CAN 或核心暂停则
  * 停止节点；节点不存在时每 250 ms 尝试重建一次。运行中每 250 ms 读取
- * 状态：总线错误计数增量上报为接口错误；bus-off 时调用 twai_node_recover()
+ * 状态：bus-off 时调用 twai_node_recover()
  * 并置 recovering，退出 bus-off 后清除。每次最多从接收队列取 32 帧送入
  * c3_can()，避免单次轮询占用过久。
  */
 static void poll_bus(uint32_t now)
 {
-    unsigned n = atomic_exchange(&bus_drops, 0);
-    if (n) {
-        c3_fault(n, 1, now);
-    }
+    report_bus(now);
     if (!bus_selected() || c3_paused()) {
         if (bus) {
             stop_bus();
@@ -243,26 +270,20 @@ static void poll_bus(uint32_t now)
         return;
     }
     if (!bus) {
-        if (now - last_start >= 250 && !start_bus(now)) {
-            c3_fault(0, 1, now);
+        if (now - last_start >= 250) {
+            start_bus(now);
         }
         return;
     }
     if (now - last_status >= 250) {
         last_status = now;
         twai_node_status_t status;
-        twai_node_record_t record;
-        if (twai_node_get_info(bus, &status, &record) == ESP_OK) {
-            if (record.bus_err_num != last_errors) {
-                c3_fault(0, record.bus_err_num - last_errors, now);
-                last_errors = record.bus_err_num;
-            }
+        if (twai_node_get_info(bus, &status, NULL) == ESP_OK) {
             if (status.state != TWAI_ERROR_BUS_OFF) {
                 recovering = false;
             } else if (!recovering && twai_node_recover(bus) == ESP_OK) {
-                last_errors = 0;
                 recovering = true;
-                c3_fault(0, 1, now);
+                c3_can_fault(C3_CAN_BUS_OFF, 1, now);
             }
         }
     }

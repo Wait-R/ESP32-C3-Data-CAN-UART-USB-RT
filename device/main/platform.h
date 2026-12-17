@@ -27,10 +27,12 @@ void board_poll(uint32_t now);
 void board_led(uint8_t r, uint8_t g, uint8_t b);
 
 /**
- * @brief 初始化 Wi-Fi STA、ESP-NOW 和广播发现对端。
+ * @brief 初始化 Wi-Fi 驱动，先不开启射频。
  * @param mac 输出本机 6 字节站点 MAC。
  */
 void radio_init(uint8_t mac[6]);
+/** @brief 启停 STA 与 ESP-NOW，不改变持久化的绑定。 */
+bool radio_power(bool enabled);
 /** @brief 在主任务中取出无线发送结果、溢出计数和接收队列并送入核心。 */
 void radio_poll(void);
 /**

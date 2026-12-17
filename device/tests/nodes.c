@@ -10,7 +10,8 @@ typedef struct {
     unsigned nv_len[2], size;
     uint8_t rgb[3];
     C3Can can;
-    bool reboot, bound, enc;
+    bool reboot, bound, enc, powered;
+    unsigned starts;
     uint8_t peer[6], key[16];
 } Sim;
 static Sim bank[3];
@@ -44,8 +45,17 @@ static bool apply(const C3Config *c)
 {
     return c->led <= 100;
 }
+static bool radio_power(bool enabled)
+{
+    assert(enabled != me.powered);
+    me.powered = enabled;
+    me.starts += enabled;
+    me.bound = false;
+    return true;
+}
 static bool radio(const uint8_t *p, const uint8_t *l, bool e, unsigned r)
 {
+    assert(me.powered);
     me.bound = p != NULL;
     me.enc = e;
     if (p)
@@ -57,7 +67,7 @@ static bool radio(const uint8_t *p, const uint8_t *l, bool e, unsigned r)
 static bool send_air(const uint8_t *p, size_t n, bool broadcast)
 {
     (void)broadcast;
-    assert(!me.size && n <= C3_MTU);
+    assert(me.powered && !me.size && n <= C3_MTU);
     me.size = n;
     memcpy(me.air, p, n);
     return true;
@@ -114,12 +124,13 @@ static bool secret(const uint8_t p[65], uint8_t s[32])
     return true;
 }
 static const C3Hal hal = {load,  save,  apply, radio,   send_air, wire, bus,
-                          flush, color, rng,   restart, digest,   pub,  secret};
+                          flush, color, rng,   restart, digest,   pub,  secret, radio_power};
 static void boot(unsigned i)
 {
     pick(i);
     const uint8_t mac[] = {2, 1, 2, 3, 4, (uint8_t)i};
     me.size = me.n = me.count = 0;
+    me.powered = me.bound = false;
     c3_init(&hal, mac, now);
 }
 static void run(unsigned ms)
@@ -572,6 +583,76 @@ static void staggered_pairing(void)
     }
     puts("PASS lost first INVITE and staggered buttons in both MAC orders");
 }
+static void standalone(void)
+{
+    uint8_t values[CFG * 2];
+    fresh_pair();
+    c3_key(false, 100, now);
+    run(3600);
+    check_binding();
+    enter();
+    cmd(READ, NULL, 0, 0);
+    assert(A.n == 19 + 2 * SNAP);
+    memcpy(values, A.data + 15, CFG);
+    memcpy(values + CFG, A.data + 15 + SNAP, CFG);
+    values[24] = values[24 + CFG] = 6;
+    cmd(APPLY, values, sizeof values, 0);
+    assert(A.powered && B.powered && B.node.guest);
+    drop_kind = HEART;
+    leave();
+    run(700);
+    assert(!A.powered && !B.powered && !B.node.guest && !c3_paused());
+    assert(A.node.nv.bound && B.node.nv.bound && !A.bound && !B.bound);
+    boot(0);
+    boot(1);
+    run(3000);
+    assert(!A.powered && !B.powered && A.starts == 1 && B.starts == 1);
+    enter();
+    cmd(READ, NULL, 0, 0);
+    assert(A.n == 19 + SNAP && !A.powered && !B.node.guest);
+    assert((A.data[15 + CFG + 12] & 0xc0) == 0x80);
+    unsigned errors = g.stats.errors, drops = g.stats.drops;
+    c3_can_fault(C3_CAN_TX_ERROR, 1, now);
+    assert(g.stats.history[0] == 25 && g.stats.drops == drops + 1);
+    for (int kind = C3_CAN_NO_ACK; kind <= C3_CAN_START_ERROR; ++kind) {
+        c3_can_fault((C3CanFault)kind, 2, now);
+        assert(g.stats.history[0] == 19 + kind);
+    }
+    assert(g.stats.errors == errors + 12);
+    c3_can_fault(C3_CAN_OTHER, 1, now);
+    assert(g.stats.history[0] == IO_ERROR);
+    cmd(PAIR, NULL, 0, 0);
+    assert(A.powered && !B.powered);
+    cmd(READ, NULL, 0, 0);
+    assert((A.data[15 + CFG + 12] & 0xc0) == 0xc0);
+    pick(1);
+    c3_key(false, 100, now);
+    run(4200);
+    assert(g.host && !B.node.guest && !A.powered && !B.powered);
+    assert(g.stats.history[0] == BOUND && B.node.stats.history[0] == BOUND);
+    assert(!memcmp(g.nv.lmk, B.node.nv.lmk, 16));
+    cmd(READ, NULL, 0, 0);
+    assert(A.n == 19 + SNAP);
+    values[24] = 5;
+    cmd(APPLY, values, CFG, 0);
+    leave();
+    assert(!A.powered && !B.powered);
+    Settings old = g.nv;
+    c3_key(false, 100, now);
+    run(31000);
+    assert(!A.powered && !B.powered && !memcmp(&old, &g.nv, sizeof old));
+    enter();
+    values[24] = 1;
+    cmd(APPLY, values, CFG, 0);
+    leave();
+    assert(A.powered && !B.powered && !B.node.guest);
+    pick(1);
+    cfg_now.mode = 1;
+    apply_hw();
+    run(1600);
+    assert(A.powered && B.powered && g.synced && B.node.synced);
+    puts("PASS M05/M06 radio off, guest release, direct configuration, temporary pairing and wake");
+}
 static void choices(void)
 {
     memset(bank, 0, sizeof bank);
@@ -660,6 +741,7 @@ int main(int argc, char **argv)
     failure();
     usb_pairing();
     staggered_pairing();
+    standalone();
     choices();
     return 0;
 }

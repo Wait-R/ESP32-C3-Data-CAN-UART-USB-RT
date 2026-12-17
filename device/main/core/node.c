@@ -104,6 +104,19 @@ void c3_fault(unsigned drops, unsigned errors, uint32_t now)
     }
 }
 
+void c3_can_fault(C3CanFault kind, unsigned count, uint32_t now)
+{
+    if (!count)
+        return;
+    g.now = g.blink = now;
+    if (kind == C3_CAN_TX_ERROR)
+        g.stats.drops += count;
+    else
+        g.stats.errors += count;
+    event(kind < C3_CAN_OTHER ? PAIR_TIMEOUT + 1 + kind : IO_ERROR);
+    g.dirty = true;
+}
+
 /**
  * @brief 计算统计 CRC、尝试写入 NVS 并维护保存时间。
  *
@@ -212,6 +225,19 @@ bool c3_paused(void)
            (!local() && (g.remote_hot || g.pair.trial));
 }
 
+bool wake_radio(void)
+{
+    if (g.radio_on)
+        return true;
+    if (!g.h->radio_power(true)) {
+        c3_fault(0, 1, g.now);
+        return false;
+    }
+    g.radio_on = true;
+    g.last_heart = g.now - 1000;
+    return true;
+}
+
 /**
  * @brief 按当前绑定、密钥、加密和档位配置 ESP-NOW。
  *
@@ -220,6 +246,9 @@ bool c3_paused(void)
  */
 void configure_radio(void)
 {
+    // In M05/M06 only the pairing handshake installs a temporary unicast peer.
+    if (g.standalone || !g.radio_on)
+        return;
     if (!g.h->radio(g.nv.bound ? g.nv.peer : NULL, g.nv.lmk, g.running_enc, g.rate)) {
         g.fault = true;
         event(IO_ERROR);
@@ -239,7 +268,20 @@ void apply_hw(void)
     g.uart7 = cfg_now.bits == 7;
     g.rate = cfg_now.radio ? cfg_now.radio : 2;
     g.running_enc = cfg_now.enc;
-    configure_radio();
+    bool was_standalone = g.standalone;
+    g.standalone = cfg_now.mode == 5 || cfg_now.mode == 6;
+    if (g.standalone) {
+        if (!was_standalone) {
+            // Allow several host=0 heartbeats to release a previously managed peer.
+            g.radio_sleep_at = g.now + (g.linked ? 450 : 0);
+            if (!g.pair.stage && !g.pair.seeking)
+                memset(&g.pair, 0, sizeof g.pair);
+        }
+    } else if (!wake_radio()) {
+        g.fault = true;
+    } else if (!g.pair.trial && !g.pair.provisional) {
+        configure_radio();
+    }
 }
 
 /**

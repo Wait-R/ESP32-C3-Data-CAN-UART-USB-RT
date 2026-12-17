@@ -33,6 +33,12 @@ const uint8_t *radio_peer_address(void)
     return bound ? remote.peer_addr : NULL;
 }
 
+void radio_peer_reset(void)
+{
+    bound = false;
+    memset(&remote, 0, sizeof remote);
+}
+
 /**
  * ESP-NOW 用 PMK 处理 LMK。两端和重启后的同一绑定必须使用同一组密钥。
  * 本机只保留一个单播对端，由已协商的 LMK 派生独立 PMK，无需新增 NVS 字段。
@@ -73,8 +79,7 @@ bool radio_configure(const uint8_t *peer, const uint8_t *lmk, bool enc, unsigned
         if (bound && esp_now_del_peer(remote.peer_addr) != ESP_OK) {
             return false;
         }
-        bound = false;
-        memset(&remote, 0, sizeof remote);
+        radio_peer_reset();
         return true;
     }
     if ((peer[0] & 1) || (enc && !lmk)) {

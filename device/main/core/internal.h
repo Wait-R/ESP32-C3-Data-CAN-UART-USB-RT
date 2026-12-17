@@ -220,6 +220,9 @@ typedef struct {
      * 对端配置兼容。
      */
     bool running_enc, busy, got_seq, peer_host, ack, active_test, uart7, fence, compatible;
+    /** 已应用的 M05/M06 仅本机管理。保存新配置时仍须按旧模式完成双端退出。 */
+    bool standalone, radio_on;
+    uint32_t radio_sleep_at; /**< 本地模式下发送最后几帧退出或配对同步心跳的截止时间。 */
     /**
      * 链路代次与序号：本端代次、已见对端代次、下一个上行序号、
      * 已接收的最近序号、最近无线提交时间、未使用保留字段、
@@ -318,8 +321,10 @@ void clear_stats(void);
 void disconnect_peer(void);
 /** @brief 使用当前绑定/密钥/加密/档位重新配置 ESP-NOW 对端。 */
 void configure_radio(void);
+/** @brief 启动射频和广播接收；返回 false 时本地业务仍可使用。 */
+bool wake_radio(void);
 /** @brief 开始一次新的配对发现或重新发现。 */
-void pair_start(void);
+bool pair_start(void);
 /** @brief 处理收到的配对/试连帧。 */
 void pair_rx(const uint8_t *mac, unsigned k, const uint8_t *p, unsigned n);
 /** @brief 推进配对状态机；返回 true 表示本 tick 已提交无线帧。 */

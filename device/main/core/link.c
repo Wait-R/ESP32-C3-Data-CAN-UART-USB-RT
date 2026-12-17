@@ -33,15 +33,16 @@
  */
 bool air(unsigned k, uint32_t seq, const uint8_t *body, unsigned n)
 {
-    if (g.busy || n > C3_MTU - HEAD)
+    if (!g.radio_on || g.busy || n > C3_MTU - HEAD)
         return false;
     uint8_t p[C3_MTU] = {0xc3, 0x4c, 2, (uint8_t)k};
     wr32(p + 4, g.epoch);
     wr32(p + 8, g.seen);
     wr32(p + 12, seq);
-    p[16] = g.host | (g.hot << 1) | (g.guest << 2) | (g.delayed << 3);
+    bool manage = g.host && !g.standalone;
+    p[16] = manage | (g.hot << 1) | (g.guest << 2) | (g.delayed << 3);
     p[17] = cfg_now.mode | (cfg_now.usb_end << 7);
-    if (g.host && age(g.last_host) < 60000)
+    if (manage && age(g.last_host) < 60000)
         wr16(p + 18, 60000 - age(g.last_host));
     if (body)
         memcpy(p + HEAD, body, n);
@@ -93,7 +94,7 @@ static void remote_state(const uint8_t *p)
 {
     uint32_t epoch = rd32(p + 4);
     bool changed = g.seen != epoch;
-    bool host = (p[16] & 1) && rd16(p + 18) > 0;
+    bool host = !g.standalone && (p[16] & 1) && rd16(p + 18) > 0;
     if (changed) {
         g.seen = epoch;
         if (!local() || host || g.guest)
@@ -150,6 +151,8 @@ static void remote_state(const uint8_t *p)
 void c3_receive(const uint8_t mac[6], const uint8_t *p, size_t n, int rssi, uint32_t now)
 {
     g.now = now;
+    if (!g.radio_on || (g.standalone && !g.pair.seeking && !g.pair.stage))
+        return;
     if (n < HEAD || n > C3_MTU || p[0] != 0xc3 || p[1] != 0x4c || p[2] != 2 || !rd32(p + 4) ||
         !memcmp(mac, g.mac, 6))
         return;
@@ -160,7 +163,7 @@ void c3_receive(const uint8_t mac[6], const uint8_t *p, size_t n, int rssi, uint
         pair_rx(mac, k, b, n);
         return;
     }
-    if (g.pair.trial)
+    if (g.pair.trial || (g.standalone && (!g.pair.provisional || k != HEART)))
         return;
     if (!g.nv.bound || memcmp(mac, g.nv.peer, 6) || k < HEART || k > PONG)
         return;
@@ -285,6 +288,28 @@ static void auto_rate(void)
     }
 }
 
+/** 本地模式只在临时配对及退出原无线会话时发送同步心跳。 */
+static void standalone_tick(void)
+{
+    if (g.pair.seeking || g.pair.stage) {
+        if (!g.pair.provisional)
+            return;
+    } else if (!g.nv.bound || due(g.radio_sleep_at)) {
+        if (!g.h->radio_power(false)) {
+            c3_fault(0, 1, g.now);
+            g.radio_sleep_at = g.now + 1000;
+            return;
+        }
+        g.radio_on = g.linked = g.synced = g.peer_host = g.remote_hot = false;
+        g.compatible = g.active_test = g.ack = false;
+        g.seen = g.reply_n = 0;
+        g.rssi = 0;
+        return;
+    }
+    if (age(g.last_heart) >= 120 && air(HEART, 0, NULL, 0))
+        g.last_heart = g.now;
+}
+
 /**
  * @brief 推进无线链路的主状态机。
  *
@@ -304,7 +329,9 @@ static void auto_rate(void)
  */
 void radio_tick(void)
 {
-    if (g.linked && age(g.contact) >= 1800) {
+    if (!g.radio_on)
+        return;
+    if (!g.standalone && g.linked && age(g.contact) >= 1800) {
         g.linked = g.synced = false;
         g.down_at = g.now;
         g.stats.disconnects++;
@@ -321,7 +348,13 @@ void radio_tick(void)
         g.busy = false;
         c3_fault(0, 1, g.now);
     }
-    if (pair_tick() || g.pair.trial || !g.nv.bound)
+    if (pair_tick())
+        return;
+    if (g.standalone) {
+        standalone_tick();
+        return;
+    }
+    if (g.pair.trial || !g.nv.bound)
         return;
     if (!g.pair.provisional)
         auto_rate();
