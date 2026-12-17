@@ -51,6 +51,6 @@ python -m esptool --chip esp32c3 --port COM7 write-flash --flash-mode dio --flas
 - **找不到 COM 口**：换一根确认能传数据的 USB 线，直接连接电脑；在设备管理器里拔插一次，确认哪个端口随板卡出现或消失。
 - **VS Code 提示 OpenOCD 未运行**：使用板载 USB 虚拟串口时，选择 `ESP-IDF: Flash (UART) your Project`，不要选 JTAG 烧录。上面的 `esptool` 命令也不需要 OpenOCD。见 [Espressif 的烧录方式](https://docs.espressif.com/projects/vscode-esp-idf-extension/en/latest/flashdevice.html)。
 - **串口可见但连不上下载器**：先排除端口占用，再重试自动连接。SW1（GPIO0）是配对键，不是 BOOT；ESP32-C3 在复位时以 GPIO9 为低、GPIO8 为高进入 ROM 串口下载模式。若需手动进入，先核对该版 PCB 的原理图和可用焊盘。见 [Espressif 的启动模式说明](https://docs.espressif.com/projects/esptool/en/latest/esp32c3/advanced-topics/boot-mode-selection.html)。
-- **两块 M06 之间 CAN 收不到**：M06 只走“USB ↔ 本机 CAN”，不经过无线。确认两块板各自由 USB 连接电脑、都选择 M06；CAN_H 对 CAN_H、CAN_L 对 CAN_L，并共地；两端波特率一致，总线两端有合适的 120 Ω 终端。先进入配置确认 CAN 为“正常收发”而非只监听，再退出使用 CAN 助手。2.0.2 会在状态快照的最近事件中显示 CAN 无 ACK、位错误、格式/填充错误、总线关闭、仲裁丢失、启动失败或发送失败。若发送端持续报位/格式错误而接收端完全无收帧，断开总线后单独测量故障板的 CAN_TXD（GPIO7，空闲应为高电平）；若被板内拉低，重点检查该板 TJA1051、GPIO7 焊接或短路。本次实机定位过程见[验证记录](../验证记录.md)。
+- **两块 M06 之间 CAN 收不到**：M06 只走“USB ↔ 本机 CAN”，不经过无线。确认两块板各自由 USB 连接电脑、都选择 M06；CAN_H 对 CAN_H、CAN_L 对 CAN_L，并共地；两端波特率一致，总线两端有合适的 120 Ω 终端。先进入配置确认 CAN 为“正常收发”而非只监听，再退出使用 CAN 助手。2.0.2 会在状态快照的最近事件中显示 CAN 无 ACK、位错误、格式/填充错误、总线关闭、仲裁丢失、启动失败或发送失败。若发送端持续报位/格式错误而接收端完全无收帧，断开总线后单独测量故障板的 CAN_TXD（GPIO7，空闲应为高电平）；若被板内拉低，重点检查该板 TJA1051、GPIO7 焊接或短路。若 TX 空闲已为高且能正常输出高/低，但发送仍报位错误，应检查 TJA1051 的 RXD（引脚 4）到 ESP32-C3 GPIO6 是否连通、收发器供电/接地及焊接，必要时更换收发器；本次“先 TX 被拉低、重焊后转为 RX 回环异常”的完整实机定位过程见[验证记录](../验证记录.md)。
 
 完整项目的 `device/README.md` 包含接口定义与板级验收清单。镜像编译与摘要检查无法验证实际无线距离、串口满速稳定性、CAN 时序或温度阈值。
