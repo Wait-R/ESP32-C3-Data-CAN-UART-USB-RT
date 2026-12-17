@@ -5,6 +5,7 @@ import { hex, concat, type RecordItem, type Dir } from './data'
 import { time, pad, save, run, type Workspace } from './work'
 const props=defineProps<{w:Workspace,can?:boolean}>()
 const w=props.w
+const capture=props.can?w.canCapture:w.capture
 const paused=ref(false)
 const auto=ref(true)
 const stamp=ref(true)
@@ -24,16 +25,16 @@ function render(r:RecordItem){
   return w.rxHex?hex(r.bytes):r.text||''
 }
 function update(force=false) {
-  const last=w.capture.items(1)[0]?.id??0
+  const last=capture.items(1)[0]?.id??0
   if(!force&&(paused.value||last===lastId))return
   lastId=last
-  dropped.value=w.capture.dropped
+  dropped.value=capture.dropped
   const needle=filter.value.trim().toLowerCase()
-  const list=paused.value?frozen.value:w.capture.items()
+  const list=paused.value?frozen.value:capture.items()
   const items:RecordItem[]=[]
   for(let i=list.length-1;i>=0;i--){
     const r=list[i]
-    if(!!r.frame!==!!props.can||(dir.value!=='all'&&dir.value!==r.dir))continue
+    if(dir.value!=='all'&&dir.value!==r.dir)continue
     if(needle && !(r.frame?hexId(r.frame)+' '+render(r):render(r)).toLowerCase().includes(needle))continue
     items.push(r)
     if(items.length>(page.value+1)*150)break
@@ -45,16 +46,18 @@ function update(force=false) {
 watch(()=>w.tick,()=>update(),{immediate:true})
 watch([dir,filter,()=>w.rxHex],()=>{page.value=0;update(true)})
 watch(auto,()=>update(true))
-watch(paused,b=>{frozen.value=b?w.capture.items():[];page.value=0;update(true)})
+watch(paused,b=>{frozen.value=b?capture.items():[];page.value=0;update(true)})
 function clear(){
   w.capture.clear()
+  w.canCapture.clear()
+  w.passiveDecoder.reset()
   frozen.value=[]
   page.value=0
   update(true)
 }
 function download(binary=false){
   void run(()=>{
-    const all=w.capture.items().filter(r=>!!r.frame===!!props.can)
+    const all=capture.items()
     const id=w.s.path+'-'+Date.now()
     if(binary){
       const packets=all.filter(r=>r.dir==='rx').map(r=>r.bytes)
@@ -106,7 +109,7 @@ function jump(n:number){
       </div></template>
     </div>
     <div class="row">
-      <small>共享缓存 {{w.capture.count.toLocaleString()}} 条 · {{(w.capture.size/1024).toFixed(1)}} KiB</small>
+      <small>{{can?'CAN':'串口'}}缓存 {{capture.count.toLocaleString()}} 条 · {{(capture.size/1024).toFixed(1)}} KiB</small>
       <small class="warn" v-if="dropped">已淘汰 {{dropped}} 条</small>
       <div class="spacer"></div>
       <button class="plain" :disabled="count<=(page+1)*150" @click="jump(1)">较早</button>

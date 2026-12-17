@@ -98,7 +98,21 @@ export class Uart7Decoder {
 }
 export class Decoder {
   pending: Uint8Array = new Uint8Array()
-  feed(data: Uint8Array, handle: (kind: number, id: number, body: Uint8Array) => void) {
+  reset() {
+    this.pending = new Uint8Array()
+  }
+  feedCan(data: Uint8Array, handle: (frame: CanFrame, body: Uint8Array) => void) {
+    this.feed(data, (_kind, _id, body) => {
+      let frame: CanFrame
+      try {
+        frame = unpackCan(body)
+      } catch {
+        return
+      }
+      handle(frame, body)
+    }, true)
+  }
+  feed(data: Uint8Array, handle: (kind: number, id: number, body: Uint8Array) => void, canOnly = false) {
     const buf = concat(this.pending, data),
       v = view(buf)
     let i = 0
@@ -114,7 +128,8 @@ export class Decoder {
         continue
       }
       const n = v.getUint16(i + 12, true)
-      if (n > 1024) {
+      // Ignore unrelated headers before waiting for a body on an unclassified byte stream.
+      if (n > 1024 || (canOnly && (buf[i + 9] !== op.can || v.getUint16(i + 10, true) !== 0 || n < 6 || n > 14))) {
         i++
         continue
       }
@@ -229,6 +244,13 @@ const historyNames = [
   '重传超时',
   '存储异常',
   '配对超时',
+  'CAN 未收到 ACK',
+  'CAN 位错误',
+  'CAN 帧格式或填充错误',
+  'CAN 总线关闭',
+  'CAN 仲裁失败',
+  'CAN 启动失败',
+  'CAN 发送失败',
 ]
 export function snapshot(data: Uint8Array) {
   if (data.length < 140) throw Error('状态长度异常')
@@ -253,6 +275,7 @@ export function snapshot(data: Uint8Array) {
     alarm: !!(f & 4),
     hot: !!(f & 8),
     viaUSB: !!(f & 32),
+    ...(f & 0x80 ? { radioRunning: !!(f & 0x40) } : {}),
     password: !!(f & 16),
     rssi: v.getInt8(13),
     temp: t(14),

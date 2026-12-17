@@ -110,6 +110,7 @@ const confirmText=(name:string)=>arm.value===name?'再次点击确认'+name:name
         <label v-if="[3,4].includes(local.mode)" class="flex">USB 位置<select v-model="local.usbEnd"><option :value="true">本端</option><option :value="false">对端</option></select></label>
         <div class="path"><b>{{ports[0]}}</b><ArrowLeftRight/>{{wireless?'ESP-NOW':'本机'}}<ArrowLeftRight/><b>{{ports[1]}}</b></div>
       </div>
+      <div class="notice" v-if="[5,6].includes(local.mode)">本地模式仅保存本机设置。固件 2.0.2 起，本地模式会关闭无线。两台设备都处于本地模式时，切回无线需分别直连两台设备配置。</div>
       <div class="notice" v-if="wireless&&!s.peer">对端不可用。仅可修改本端，配对或连接恢复后请重新核对两端设置。</div>
       <div v-if="wireless" class="grid three">
         <label>无线预设<select v-model="local.radio"><option v-for="(v,k) in radios" :key="k" :value="k">{{v}}</option></select></label>
@@ -148,7 +149,7 @@ const confirmText=(name:string)=>arm.value===name?'再次点击确认'+name:name
     <section class="panel">
       <h2><Radio/>本端管理 <small>下方操作立即执行，独立于配置草稿</small></h2>
       <div class="row wrap">
-        <span class="row"><RadioTower/>{{s.status?.pairing?'配对中…':s.status?.peer||'未配对'}}</span>
+        <span class="row"><RadioTower/>{{s.status?.radioRunning===false?'无线已关闭 · ':''}}{{s.status?.pairing?'配对中…':s.status?.peer||'未配对'}}</span>
         <button :disabled="busy||s.status?.pairing" @click="action(()=>pair(s),'已发起配对，请查看绑定状态')">发起配对</button>
         <button v-if="s.status?.peer" class="danger" :disabled="busy" @click="confirmAction('解除绑定',()=>unpair(s))">{{confirmText('解除绑定')}}</button>
         <div class="spacer"></div>

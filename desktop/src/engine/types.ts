@@ -38,6 +38,7 @@ export type Status = {
   history: string[]
   password: boolean
   viaUSB?: boolean
+  radioRunning?: boolean
 }
 export type Test = {
   kind: 'range' | 'speed'

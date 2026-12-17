@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
+import {Decoder, concat, encode, op, packCan, snapshot} from '../src/engine/codec.ts'
 import {Capture, Samples, Integrity, checksum, compose, encoder, hex, unhex, parseFrame, saveTrace, loadTrace, checkParser} from '../src/data.ts'
 
 test('checksums use the designated presets and little-endian suffixes',()=>{
@@ -16,6 +17,58 @@ test('CAN IDs and DLC stay within classic CAN limits',()=>{
   assert.throws(()=>parseFrame({...frame,dlc:2}))
   assert.throws(()=>parseFrame({...frame,id:'20000000',ext:true}))
   assert.deepEqual(parseFrame({...frame,ext:true,id:'1fffffff',rtr:true,dlc:8}).data,[])
+})
+test('snapshot distinguishes reported radio power from link state and preserves the paired MAC',()=>{
+  const b=new Uint8Array(140)
+  b.set([1,2,3,4,5,6],58)
+  for(const mode of [5,6]){
+    b[24]=mode
+    for(const flags of [0,0x40,0x80,0xc0]){
+      b[64]=flags|0x20
+      const {status}=snapshot(b)
+      assert.equal(status.viaUSB,true)
+      assert.equal(status.linked,false)
+      assert.equal(status.peer,'01:02:03:04:05:06')
+      assert.equal(status.radioRunning,flags&0x80?!!(flags&0x40):undefined)
+    }
+  }
+})
+test('snapshot labels classic CAN fault codes and retains the preceding pairing timeout',()=>{
+  const b=new Uint8Array(140)
+  for(let i=0;i<8;i++)b[100+i*5]=18+i
+  assert.deepEqual(snapshot(b).status.history,[
+    '配对超时','CAN 未收到 ACK','CAN 位错误','CAN 帧格式或填充错误','CAN 总线关闭',
+    'CAN 仲裁失败','CAN 启动失败','CAN 发送失败',
+  ].map(item=>'+0 s · '+item))
+})
+test('passive CAN decoder accepts every split, multiple frames, extended IDs and RTR',()=>{
+  const f={id:0x123,ext:false,rtr:false,dlc:8,data:[0,1,2,3,4,5,6,7]}
+  const g={id:0x1fffffff,ext:true,rtr:true,dlc:8,data:[]}
+  const wire=concat(encode(op.can,0,packCan(f)),encode(op.can,0,packCan(g)))
+  for(let i=0;i<=wire.length;i++){
+    const d=new Decoder(),frames=[]
+    d.feedCan(wire.slice(0,i),frame=>frames.push(frame))
+    d.feedCan(wire.slice(i),frame=>frames.push(frame))
+    assert.deepEqual(frames,[f,g])
+    assert.equal(d.pending.length,0)
+  }
+})
+test('passive CAN decoder rejects malformed packets, recovers from noise and discards partial data on reset',()=>{
+  const f={id:0x123,ext:false,rtr:false,dlc:1,data:[42]}
+  const body=packCan(f),good=encode(op.can,0,body),bad=good.slice()
+  bad[bad.length-1]^=1
+  const d=new Decoder(),frames=[]
+  const push=bytes=>d.feedCan(bytes,frame=>frames.push(frame))
+  push(good.slice(0,-1))
+  d.reset()
+  push(good.slice(-1))
+  const noise=concat(
+    bad,encode(op.bytes,0,body),encode(op.can,1,body),
+    ...[[4,1,0,0,0,0,1],[0,9,0,0,0,0],[0,1,0,0,0,0],[0,0,0,8,0,0],[2,1,0,0,0,0,0]]
+      .map(a=>encode(op.can,0,Uint8Array.from(a))),
+    encode(op.can,0,new Uint8Array(1024)).slice(0,14),good)
+  for(const byte of noise)push(Uint8Array.of(byte))
+  assert.deepEqual(frames,[f])
 })
 test('capture decodes fragmented UTF-8 independently per direction and evicts oldest complete records',()=>{
   const a=new Capture(7,3)

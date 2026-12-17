@@ -1,6 +1,7 @@
 import { reactive, ref, shallowReactive, markRaw, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { sessions, send, sendCan, subscribe, type Session, type Config } from './engine'
+import { ports, sessions, send, sendCan, subscribe, type Session, type Config, type CanFrame } from './engine'
+import { Decoder } from './engine/codec'
 import { Capture, Samples, Integrity, concat, type Parser, type Dir } from './data'
 
 export const modes = ['未读取','无线串口','无线 CAN','USB 转远端串口','USB 转远端 CAN','本地 USB 转串口','本地 USB 转 CAN','本地回环']
@@ -80,8 +81,11 @@ export function newFrame() {
 }
 type Job = {id:number; stop:()=>void}
 function make(s:Session) {
+  const usb=ports.value.find(p=>p.path===s.path)
   return reactive({
     s, capture:markRaw(new Capture()), updated:0, tick:0, jobs:shallowReactive(new Map<string,Job>()),
+    canCapture:markRaw(new Capture()), passiveDecoder:markRaw(new Decoder()),
+    passiveCan:!s.sim && usb?.vid===0x303a && usb.pid===0x1001,
     draft:null as {local:Config;peer:Config;peerMac?:string}|null,
     last: {rx:s.rx,tx:s.tx,at:performance.now()}, rx:[0], tx:[0], samples:markRaw(new Samples()),
     parser:{type:'Uint16',little:true,offset:0,stride:2} as Parser, parsing:false,
@@ -169,10 +173,7 @@ export function stress(w:Workspace) {
 }
 
 export function observe() {
-  const off=subscribe((s,dir,bytes,frame)=>{
-    const w=work(s)
-    w.capture.add(dir,bytes,frame)
-    if(dir!=='rx')return
+  function measure(s:Session,bytes:Uint8Array,frame?:CanFrame){
     for(const other of active.values()){
       const t=other.stress
       if(!t.receiving || !t.stats || t.target!==s.path)continue
@@ -189,7 +190,21 @@ export function observe() {
         t.lastRx=now
       }
     }
+  }
+  const off=subscribe((s,dir,bytes,frame)=>{
+    const w=work(s)
+    const capture=frame?w.canCapture:w.capture
+    capture.add(dir,bytes,frame)
+    if(dir!=='rx')return
+    measure(s,bytes,frame)
     if(frame)return
+    // A preview is local to this view. The engine and scripts get the original RX exactly once.
+    if(w.passiveCan && !s.sim && !s.config && s.mode==='data'){
+      w.passiveDecoder.feedCan(bytes,(preview,body)=>{
+        w.canCapture.add('rx',body,preview)
+        measure(s,body,preview)
+      })
+    }
     if(w.parsing)w.samples.push(bytes,w.parser)
     const r=w.reply
     if(!r.enabled || !canWrite(s))return
@@ -214,7 +229,10 @@ export function observe() {
     for (const s of sessions) {
       const w=work(s)
       if (s.mode==='data') w.draft=null
-      if (!canWrite(s)) halt(w)
+      if (!canWrite(s)) {
+        halt(w)
+        w.passiveDecoder.reset()
+      }
       if (s.status && prev?.find(item=>item[0]===s.path)?.[3]!==s.status) w.updated=Date.now()
       if(w.jobs.has('压测') && !rows.some(([p,m,state])=>p===w.stress.target && m==='data' && state==='open')) halt(w,'压测')
     }

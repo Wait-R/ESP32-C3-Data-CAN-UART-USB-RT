@@ -35,7 +35,12 @@ async function once(f:Frame){
 </script>
 <template>
   <div class="stack">
-    <div v-if="blocked" class="notice">{{blocked}}</div>
+    <div v-if="!s.config&&!s.sim&&s.state==='open'&&s.mode==='data'" class="notice wrap">
+      <label><input type="checkbox" v-model="w.passiveCan" @change="w.passiveDecoder.reset()">被动接收 C3Link CAN 报文</label>
+      未读取本端配置。{{w.passiveCan?'仅显示校验通过的 CAN 报文，串口助手保留原始数据。':'当前仅记录原始串口数据。'}}
+      发送前请进入配置，确认本端 USB 转 CAN 路径后退出。
+    </div>
+    <div v-else-if="blocked" class="notice">{{blocked}}</div>
     <CaptureView :w="w" can/>
     <section class="panel">
       <div class="row between">

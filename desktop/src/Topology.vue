@@ -18,7 +18,7 @@ const labels=computed(()=>{
 <template>
   <div class="topology">
     <div class="row between"><b>{{local?'M'+pad(local.mode)+' · '+modes[local.mode]:s?'业务路径未读取':'双向无线链路'}}</b>
-      <span class="row mono small"><ShieldCheck v-if="local?.enc"/>{{single?'LOCAL':s&&!local?'—':'ESP-NOW'}}</span>
+      <span class="row mono small"><ShieldCheck v-if="local?.enc&&s?.status?.radioRunning!==false"/>{{single?'LOCAL':s&&!local?'—':'ESP-NOW'}}</span>
     </div>
     <svg viewBox="0 0 500 146" width="100%" aria-hidden="true">
       <defs>

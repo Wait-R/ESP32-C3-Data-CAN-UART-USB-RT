@@ -38,7 +38,10 @@ const sides=computed(()=>[{name:'本端',status:s.value.status},{name:'对端',s
           <div class="snapshot" v-for="side in sides" :key="side.name">
             <span class="row between"><b>{{side.name}}</b><span class="mono small">{{side.status?.mac||'未读取'}}</span></span>
             <dl v-if="side.status">
-              <dt>无线状态</dt><dd>{{side.status.pairing?'配对中':side.status.linked?side.status.rssi+' dBm':side.status.peer?'离线':'未配对'}}</dd>
+              <dt>无线状态</dt><dd>{{side.status.radioRunning===false?'无线已关闭':side.status.pairing?'配对中':side.status.linked?side.status.rssi+' dBm':side.status.peer?'离线':'未配对'}}</dd>
+              <template v-if="side.status.radioRunning===false && side.status.peer">
+                <dt>已绑定对端</dt><dd class="mono">{{side.status.peer}}</dd>
+              </template>
               <dt>温度 / 最高</dt><dd :class="{warn:side.status.alarm||side.status.hot}">{{side.status.temp??'—'}} / {{side.status.peak??'—'}} °C {{side.status.hot?'过温停机':side.status.alarm?'告警':''}}</dd>
               <dt>固件 / 运行时长</dt><dd>v{{side.status.fw}} · {{duration(side.status.uptime)}}</dd>
               <dt>断线 / 重传 / 丢弃</dt><dd>{{side.status.disconnects}} / {{side.status.retries}} / {{side.status.drops}}</dd>
