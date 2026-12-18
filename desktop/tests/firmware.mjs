@@ -35,6 +35,10 @@ const fixture = await build({
       if(cmd!=='serial_write')throw Error('Unhandled '+cmd)
       window.writes++
       const out=await window.c3pipe(args.path,args.data)
+      if(args.data[9]===4 && window.onLeave){
+        out[0].push(...window.onLeave)
+        window.onLeave=null
+      }
       for(let k=0;k<2;k++){
         const bytes=out[k]
         for(let i=0;i<bytes.length;i+=17)
@@ -147,13 +151,21 @@ try {
   assert.equal(await page.evaluate(() => window.writes), n)
   await call('enter', a)
   await call('setParams', a, {mode:6,listen:false})
+  const beforeLeave = (await call('state', a)).rx
+  await page.evaluate(bytes => { window.onLeave=bytes }, wire)
   await call('exit', a)
+  assert.equal((await call('state', a)).rx - beforeLeave, 14)
+  assert.deepEqual((await call('log', a)).at(-1).frame, frame)
+  console.log('PASS CAN received immediately after LEAVE in the same USB stream')
   await page.locator('.sessions button').filter({hasText:a}).click()
   assert.equal(await passive.count(), 0)
   const rx = (await call('state', a)).rx
-  await inject(a, wire)
-  await rows.nth(1).waitFor()
-  assert.equal(await rows.count(), 2)
+  const malformed = wire.slice()
+  malformed[12]=0
+  malformed[13]=4
+  await inject(a, [...malformed,...wire])
+  await rows.nth(2).waitFor()
+  assert.equal(await rows.count(), 3)
   assert.equal((await call('state', a)).rx-rx, 14)
   assert.deepEqual((await call('log', a)).at(-1).frame, frame)
   console.log('PASS confirmed M06 keeps its CAN payload accounting and script decoding')

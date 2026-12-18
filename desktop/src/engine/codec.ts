@@ -129,7 +129,8 @@ export class Decoder {
       }
       const n = v.getUint16(i + 12, true)
       // Ignore unrelated headers before waiting for a body on an unclassified byte stream.
-      if (n > 1024 || (canOnly && (buf[i + 9] !== op.can || v.getUint16(i + 10, true) !== 0 || n < 6 || n > 14))) {
+      if (n > 1024 || (buf[i + 9] === op.can && (n < 6 || n > 14)) ||
+          (canOnly && (buf[i + 9] !== op.can || v.getUint16(i + 10, true) !== 0))) {
         i++
         continue
       }

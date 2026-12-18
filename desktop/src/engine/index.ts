@@ -49,6 +49,7 @@ class Channel {
   tail: Promise<unknown> = Promise.resolve()
   last = 0
   confirmed = 0
+  resumingCan = false
   port?: Port
   busy = 0
   closed = false
@@ -87,6 +88,8 @@ function receive(s: Session, data: Uint8Array) {
     if (p && k === (p.k | 128) && p.id === id) {
       if (b[0] === 0) {
         ch.confirmed = Date.now()
+        // The same USB read can contain the LEAVE response and the first CAN frame.
+        if (p.k === op.leave) ch.resumingCan = !!s.status?.viaUSB && canMode(s.config)
         p.done(b.slice(1))
       } else
         p.fail(
@@ -105,7 +108,7 @@ function receive(s: Session, data: Uint8Array) {
             ][b[0]] || '设备拒绝命令',
           ),
         )
-    } else if (s.mode === 'data' && !p) {
+    } else if ((s.mode === 'data' && !p) || (ch.resumingCan && k === op.can && id === 0)) {
       try {
         if (k === op.bytes) emit(s, 'rx', b)
         if (k === op.can) emit(s, 'rx', b, unpackCan(b))
@@ -193,6 +196,7 @@ export function leave(s: Session) {
     if (s.mode === 'data') return
     await request(s, op.leave)
     await new Promise((r) => setTimeout(r, 160))
+    channel(s).resumingCan = false
     s.mode = 'data'
     log(s, '退出配置')
     if (
@@ -331,6 +335,7 @@ async function attach(s: Session) {
   }
   ch.decoder = new Decoder()
   ch.line = new Uart7Decoder()
+  ch.resumingCan = false
   s.state = 'open'
   log(s, '端口已打开')
 }
