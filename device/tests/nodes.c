@@ -17,7 +17,7 @@ typedef struct {
 static Sim bank[3];
 static unsigned current, online = 2, drop_kind, blackhole;
 static uint32_t now;
-static bool disconnected;
+static bool disconnected, uart_blocked;
 #define me bank[current]
 #define A bank[0]
 #define B bank[1]
@@ -74,6 +74,8 @@ static bool send_air(const uint8_t *p, size_t n, bool broadcast)
 }
 static size_t wire(unsigned port, const uint8_t *p, size_t n)
 {
+    if (uart_blocked && port == C3_UART)
+        return 0;
     if (n > 93)
         n = 93;
     assert(me.n + n <= sizeof me.data);
@@ -416,6 +418,36 @@ static void transparent_gate(unsigned port, bool seven)
     A.n = 0;
 }
 
+static void duplex_uart(void)
+{
+    unsigned drops = g.stats.drops;
+    uint8_t usb[8192], uart[2048];
+    A.n = 0;
+    uart_blocked = true;
+    for (unsigned i = 0; i < 32; ++i) {
+        memset(usb + i * 256, i, 256);
+        memset(uart + i * 64, 127 - i, 64);
+        c3_input(C3_USB, usb + i * 256, 256, now);
+        c3_input(C3_UART, uart + i * 64, 64, now);
+        run(1);
+    }
+    assert(A.port == C3_USB && A.n == sizeof uart && !memcmp(A.data, uart, sizeof uart));
+    uart_blocked = false;
+    A.n = 0;
+    run(120);
+    assert(A.port == C3_UART && A.n == sizeof usb && !memcmp(A.data, usb, sizeof usb));
+    assert(g.stats.drops == drops);
+    A.n = 0;
+    c3_input(C3_USB, usb, 256, now);
+    run(1);
+    assert(A.n == 93);
+    purge(true);
+    run(10);
+    assert(A.n == 93 && g.stats.drops == drops + 256 - 93);
+    A.n = 0;
+    puts("PASS M05 simultaneous traffic, blocked UART, independent USB drain and partial purge");
+}
+
 static void paths(void)
 {
     C3Can f = {.id = 0x18eff3aa, .ext = 1, .dlc = 8, .data = {1, 2, 3, 4, 5, 6, 7, 8}};
@@ -465,6 +497,7 @@ static void paths(void)
     assert(A.port == C3_USB && A.n == 3);
     packet_uart(false);
     packet_uart(true);
+    duplex_uart();
     puts("PASS M05 USB packet stream, split 8-bit/7-bit UART prefixes and partial writes");
     A.n = 0;
     cfg_now.mode = 6;

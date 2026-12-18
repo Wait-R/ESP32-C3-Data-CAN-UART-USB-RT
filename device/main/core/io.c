@@ -113,10 +113,10 @@ void dequeue(bool drop)
 }
 
 /** @brief 弹出下行业务队首块（已完整写出或已丢弃）。 */
-static void pop(void)
+static void pop(OutputCursor *q, unsigned capacity)
 {
-    g.out = (g.out + 1) % DOWN;
-    g.used--;
+    q->out = (q->out + 1) % capacity;
+    q->used--;
 }
 
 /**
@@ -130,9 +130,8 @@ static void pop(void)
  * 按 IO_ERROR 记录丢弃并返回 true（表示该块已处理，不应再重传）。
  *
  * 若队尾块同端口、同类型、尚未开始写出且容量足够，并且处于可靠模式或
- * 队尾入队不足 5 ms，则尝试合并负载；源端口本身为帧格式（framed(src)）
- * 或块类型为 CAN 时不合并。此合并把前缀预读拆出的零碎原始字节合并成
- * 一块，避免一个二进制数据包耗尽 14 槽输出队列。
+ * 队尾入队不足 5 ms，则尝试合并负载。M05 两方向独立排队，发到 UART
+ * 的字节流可以连续填满队尾。CAN 帧和需要保留边界的协议包不合并。
  *
  * 队列满时：可靠链路的非本地模式返回 false，让无线对端保留该块并重传；
  * 否则丢弃数据腾出槽位。若队首已经被部分写出，不能回退硬件，因此把队首
@@ -159,32 +158,40 @@ bool deliver(uint8_t k, const uint8_t *b, unsigned n, unsigned src)
         lost(n, IO_ERROR);
         return true;
     }
-    // Prefix lookahead can split a raw stream into many tiny spans. Keep them
-    // together so one packet of binary data cannot exhaust the output queue.
+    bool uart = cfg_now.mode == 5 && port == C3_UART;
+    OutputCursor *q = uart ? &g.local_uart : &g.output;
+    Block *slots = uart ? g.up : g.down;
+    unsigned capacity = uart ? UP : DOWN;
     unsigned headroom = framed(port) ? 14 : 0;
-    if (g.used && k == BYTES && !framed(src)) {
-        Block *tail = &g.down[(g.out + g.used - 1) % DOWN];
-        if (tail->port == port && !tail->started && tail->kind == k && tail->n + n <= PAYLOAD &&
+    if (q->used && k == BYTES && (uart || !framed(src))) {
+        Block *tail = &slots[(q->out + q->used - 1) % capacity];
+        if (tail->port == port && !tail->started && tail->kind == k && (uart || tail->n + n <= PAYLOAD) &&
             (cfg_now.reliable || age(tail->stamp) < 5)) {
-            memcpy(tail->data + headroom + tail->n, b, n);
-            tail->n += n;
-            return true;
+            unsigned take = PAYLOAD - tail->n;
+            if (take > n)
+                take = n;
+            memcpy(tail->data + headroom + tail->n, b, take);
+            tail->n += take;
+            if (take == n)
+                return true;
+            b += take;
+            n -= take;
         }
     }
-    if (g.used == DOWN) {
+    if (q->used == capacity) {
         if (!local() && cfg_now.reliable)
             return false;
-        Block *d = &g.down[g.out];
+        Block *d = &slots[q->out];
         if (d->off) {
             // Finish the partial frame, discard the oldest complete one instead.
-            Block *next = &g.down[(g.out + 1) % DOWN];
+            Block *next = &slots[(q->out + 1) % capacity];
             lost(next->n, OVERFLOW);
             *next = *d;
         } else
             lost(d->n, OVERFLOW);
-        pop();
+        pop(q, capacity);
     }
-    Block *d = &g.down[(g.out + g.used++) % DOWN];
+    Block *d = &slots[(q->out + q->used++) % capacity];
     d->off = 0;
     d->port = port;
     d->stamp = g.now;
@@ -387,6 +394,8 @@ void c3_input(unsigned port, const uint8_t *b, size_t n, uint32_t now)
     }
 }
 
+static void drain(OutputCursor *q, Block *slots, unsigned capacity);
+
 /**
  * @brief 推进有线输出、解析超时和管理应答写出。
  *
@@ -395,7 +404,7 @@ void c3_input(unsigned port, const uint8_t *b, size_t n, uint32_t now)
  * 即使未写完也放弃剩余应答，避免主机不再读取时阻塞业务。随后在业务暂停
  * 时直接返回。
  *
- * 每个 tick 最多输出 8 块下行数据。非可靠链路中等待超过 100 ms 且从未
+ * 每个 tick 每个独立队列最多输出 8 块数据。非可靠链路中等待超过 100 ms 且从未
  * 写出的块会丢弃。CAN 块交给平台发送，驱动忙时停止本轮；UART1/USB 块
  * 在首次写出前若需要协议封装，就先封好完整帧并置 started（长度和 CRC
  * 此后不再变化，短写只重试同一段字节）。每块全部写完后累计实际业务
@@ -418,11 +427,18 @@ void wire_tick(void)
     }
     if (c3_paused())
         return;
-    for (unsigned i = 0; i < 8 && g.used; i++) {
-        Block *d = &g.down[g.out];
+    if (g.local_uart.used)
+        drain(&g.local_uart, g.up, UP);
+    drain(&g.output, g.down, DOWN);
+}
+
+static void drain(OutputCursor *q, Block *slots, unsigned capacity)
+{
+    for (unsigned i = 0; i < 8 && q->used; i++) {
+        Block *d = &slots[q->out];
         if (!cfg_now.reliable && !d->off && age(d->stamp) > 100) {
             lost(d->n, OVERFLOW);
-            pop();
+            pop(q, capacity);
             continue;
         }
         if (d->port == C3_CAN) {
@@ -448,6 +464,6 @@ void wire_tick(void)
         unsigned bytes = d->n - (framed(d->port) ? 18 : 0);
         g.tx += bytes;
         activity(bytes);
-        pop();
+        pop(q, capacity);
     }
 }

@@ -92,6 +92,9 @@ typedef struct {
     uint8_t kind;   /**< 块类型 BYTES 或 CAN_FRAME。 */
     bool started;   /**< 上行：已发送过；下行：协议帧已封装并开始写出。 */
 } Block;
+typedef struct {
+    unsigned out, used;
+} OutputCursor;
 /**
  * @brief 单个输入端口（UART1/USB）的管理帧/透明流共用解析缓存。
  *
@@ -180,7 +183,7 @@ typedef struct {
  * @brief 核心层全部运行时状态。
  *
  * 队列约定：up 环形队列从 first 开始共 count 项，保存等待无线确认的业务；
- * down 环形队列从 out 开始共 used 项，保存等待串口/USB/CAN 输出的业务。
+ * output 管理普通输出队列，M05 的 UART 输出单独使用 local_uart。
  * 所有时间均为 32 位毫秒时间戳，使用 age()/due() 处理回绕。
  */
 typedef struct {
@@ -230,12 +233,11 @@ typedef struct {
      */
     uint32_t epoch, seen, next_seq, last_seq, radio_at, probe_id, sent_seq, ack_seq;
     uint8_t sent_kind; /**< 最近提交无线帧的类型，用于发送失败时判断是否 DATA。 */
-    /** 待无线确认队列 up：从 first 开始 count 项；待输出队列 down：从 out 开始 used 项。 */
+    /** M05 不发送无线业务，复用 up 存储待写 UART 的块。切换模式时先清空全部队列。 */
     Block up[UP], down[DOWN];
     unsigned first; /**< up 队首下标。 */
     unsigned count; /**< up 队列项数。 */
-    unsigned out;   /**< down 队首下标。 */
-    unsigned used;  /**< down 队列项数。 */
+    OutputCursor output, local_uart;
     Parser parser[2]; /**< 输入解析缓存：0=UART1，1=USB。 */
     /**
      * 管理应答组装缓冲区（含 7 位编码膨胀）、待发远端配置请求

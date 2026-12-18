@@ -193,11 +193,16 @@ void purge(bool rotate)
 {
     for (unsigned i = 0; i < g.count; i++)
         lost(g.up[(g.first + i) % UP].n, PURGED);
-    for (unsigned i = 0; i < g.used; i++) {
-        Block *d = &g.down[(g.out + i) % DOWN];
+    for (unsigned i = 0; i < g.local_uart.used; i++) {
+        Block *d = &g.up[(g.local_uart.out + i) % UP];
         lost(d->n - d->off, PURGED);
     }
-    g.count = g.used = g.first = g.out = 0;
+    for (unsigned i = 0; i < g.output.used; i++) {
+        Block *d = &g.down[(g.output.out + i) % DOWN];
+        lost(d->n - d->off, PURGED);
+    }
+    g.count = g.first = 0;
+    g.output = g.local_uart = (OutputCursor){0};
     g.parser[0].n = g.parser[1].n = 0;
     g.got_seq = g.ack = false;
     g.traffic = g.speed = 0;
