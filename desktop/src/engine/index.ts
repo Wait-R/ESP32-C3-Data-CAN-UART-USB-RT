@@ -19,6 +19,7 @@ import {
 } from './codec'
 import type { Port, Session, SerialOptions, Config, CanFrame, Test } from './types'
 import { simulate, releaseSim, simDestination } from './sim'
+import { CanTracker, hasReceipts, newCanState } from './can'
 export * from './types'
 
 const sims = ['SIM-A', 'SIM-B'].map((path) => ({ path, product: 'C3Link 模拟器' }))
@@ -42,6 +43,7 @@ function log(s: Session, text: string) {
 }
 type Pending = { id: number; k: number; done: (b: Uint8Array) => void; fail: (e: Error) => void }
 class Channel {
+  can = new CanTracker()
   decoder = new Decoder()
   id = 0
   pending?: Pending
@@ -85,6 +87,11 @@ function receive(s: Session, data: Uint8Array) {
   if (ch.seven) data = ch.line.feed(data)
   ch.decoder.feed(data, (k, id, b) => {
     const p = ch.pending
+    if (s.can.ready && (k === op.canResult || k === op.canStats)) {
+      if (k === op.canResult) ch.can.receipt(s.can, id, b)
+      else ch.can.stats(s.can, id, b)
+      return
+    }
     if (p && k === (p.k | 128) && p.id === id) {
       if (b[0] === 0) {
         ch.confirmed = Date.now()
@@ -183,6 +190,7 @@ export function enter(s: Session, password = '') {
     ch.decoder = new Decoder()
     ch.line = new Uart7Decoder()
     await request(s, op.enter, concat(gate, p), password)
+    ch.can.stop(s.can)
     s.mode = 'config'
     log(s, '进入配置，业务暂停')
     await read(s)
@@ -198,6 +206,10 @@ export function leave(s: Session) {
     await new Promise((r) => setTimeout(r, 160))
     channel(s).resumingCan = false
     s.mode = 'data'
+    if (s.state === 'open' && canMode(s.config)) {
+      s.can = newCanState()
+      s.can.ready = hasReceipts(s)
+    }
     log(s, '退出配置')
     if (
       !s.sim &&
@@ -298,6 +310,21 @@ export function stopTest(s: Session) {
     await read(s)
   })
 }
+export function queryCan(s: Session) {
+  const ch = channel(s)
+  return ch.serial(async () => {
+    if (s.sim || s.state !== 'open' || s.mode !== 'data' || !s.can.ready || ch.can.query) return
+    const seq = ch.can.next()
+    ch.can.query = { seq, at: Date.now() }
+    try {
+      await write(s, encode(op.canStats, seq))
+    } catch (err) {
+      ch.can.query = undefined
+      s.can.stale = true
+      throw err
+    }
+  })
+}
 function transfer(s: Session, bytes: Uint8Array, f?: CanFrame) {
   return channel(s).serial(async () => {
     if (s.mode !== 'data' || s.state !== 'open') throw Error('当前无法发送业务数据')
@@ -309,21 +336,36 @@ function transfer(s: Session, bytes: Uint8Array, f?: CanFrame) {
         (s.config?.mode === 6 ? s.config.listen : s.peer?.listen !== false))
     )
       throw Error('请从已配置的 USB 转 CAN 端口发送，并检查只监听开关')
+    const tracker = channel(s).can
+    let ticket = 0
     if (s.sim) {
       const dest = simDestination(s, sessions, bytes.length)
+      if (f) {
+        ticket = tracker.track(s.can, f)
+        tracker.finish(s.can, ticket, 'ok', '模拟成功')
+      }
       emit(s, 'tx', bytes, f)
       emit(dest, 'rx', bytes, f)
     } else {
-      if (f) await write(s, encode(op.can, 0, bytes))
-      else if (packet(s)) {
+      if (f) {
+        if (s.can.ready) ticket = tracker.track(s.can, f)
+        try {
+          await write(s, encode(op.can, ticket, bytes))
+        } catch (err) {
+          tracker.finish(s.can, ticket, 'unknown', '写入异常 · 未确认')
+          throw err
+        }
+      } else if (packet(s)) {
         for (let i = 0; i < bytes.length; i += 900)
           await write(s, encode(op.bytes, 0, bytes.slice(i, i + 900)))
       } else await write(s, bytes)
       emit(s, 'tx', bytes, f)
     }
+    if (f) s.can.written++
+    return ticket
   })
 }
-export const send = (s: Session, data: Uint8Array) => transfer(s, data)
+export const send = async (s: Session, data: Uint8Array) => { await transfer(s, data) }
 export const sendCan = (s: Session, f: CanFrame) => transfer(s, packCan(f), f)
 
 async function attach(s: Session) {
@@ -344,6 +386,7 @@ export async function open(path: string, options: Partial<SerialOptions> = {}): 
   const sim = sims.some((p) => p.path === path)
   const opts: SerialOptions = { baud: 115200, bits: 8, stop: 1, parity: 'none', ...options }
   const s: Session = reactive({
+    can: newCanState(),
     path,
     label: path,
     state: 'connecting',
@@ -379,6 +422,7 @@ export async function close(s: Session) {
     if (s.sim) releaseSim(s)
     else await invoke('serial_close', { path: s.path }).catch(() => {})
   }
+  ch.can.stop(s.can)
   ch.closed = true
   if (sessions.includes(s)) sessions.splice(sessions.indexOf(s), 1)
 }
@@ -424,6 +468,7 @@ export async function init() {
       const s = sessions.find((s) => s.path === p.path)
       if (s) {
         channel(s).pending?.fail(Error(p.error))
+        channel(s).can.stop(s.can)
         s.mode = 'data'
         s.state = 'lost'
         log(s, p.error)
@@ -440,6 +485,7 @@ export async function init() {
   await import('./script').then((m) => m.install())
   window.setInterval(() => {
     for (const s of sessions) {
+      channel(s).can.expire(s.can)
       if (s.state !== 'open' || s.mode === 'data') continue
       const ch = channel(s)
       if (!ch.busy && Date.now() - ch.last > (s.mode === 'test' ? 450 : 2900))

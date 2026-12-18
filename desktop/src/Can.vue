@@ -5,6 +5,7 @@ import { sendCan } from './engine'
 import { parseFrame } from './data'
 import { run, repeat, halt, ensure, canBlock, newFrame, type Workspace } from './work'
 import CaptureView from './CaptureView.vue'
+import CanResults from './CanResults.vue'
 const p=defineProps<{w:Workspace}>()
 const w=p.w
 const s=w.s
@@ -41,6 +42,7 @@ async function once(f:Frame){
       发送前请进入配置，确认本端 USB 转 CAN 路径后退出。
     </div>
     <div v-else-if="blocked" class="notice">{{blocked}}</div>
+    <CanResults :s="s"/>
     <CaptureView :w="w" can/>
     <section class="panel">
       <div class="row between">
@@ -68,7 +70,7 @@ async function once(f:Frame){
           <button @click="w.frames.splice(i,1)" title="移除" :disabled="w.frames.length<2||w.jobs.has(f.key)"><X/></button>
         </div>
       </div>
-      <small>发送结果以主机写入端口为准，实际到达情况需在对端确认。</small>
+      <small>快捷报文按端口写入计数。指定设备是否收到，请核对对端接收记录。</small>
     </section>
   </div>
 </template>

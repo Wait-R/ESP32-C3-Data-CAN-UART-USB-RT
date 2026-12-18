@@ -1,8 +1,50 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
+import {CanTracker, newCanState, hasReceipts} from '../src/engine/can.ts'
 import {Decoder, concat, encode, op, packCan, snapshot} from '../src/engine/codec.ts'
 import {Capture, Samples, Integrity, checksum, compose, encoder, hex, unhex, parseFrame, saveTrace, loadTrace, checkParser} from '../src/data.ts'
 
+test('CAN receipts correlate across wrap and reordering; timeouts and disconnects stay unknown',()=>{
+  const t=new CanTracker(), view=newCanState()
+  t.seq=65534
+  const a=t.track(view,{id:1},0), b=t.track(view,{id:2},10)
+  assert.deepEqual([a,b],[65535,1])
+  t.receipt(view,b,Uint8Array.of(1))
+  t.receipt(view,a,Uint8Array.of(99))
+  t.receipt(view,b,Uint8Array.of(0))
+  t.receipt(view,a,Uint8Array.of(0))
+  assert.deepEqual(view.recent.map(r=>[r.id,r.state]),[[2,'failed'],[1,'ok']])
+  const c=t.track(view,{id:3},20)
+  t.expire(view,3020)
+  t.receipt(view,c,Uint8Array.of(0))
+  t.track(view,{id:4},3030)
+  t.stop(view)
+  assert.deepEqual([view.pending,view.ok,view.failed,view.unknown],[0,1,1,2])
+  for(let i=0;i<80;i++)t.receipt(view,t.track(view,{id:i}),Uint8Array.of(0))
+  assert.equal(view.recent.length,64)
+  assert.equal(view.ok,81)
+})
+test('CAN device counters require a matching query and both M04 endpoints must support feedback',()=>{
+  const t=new CanTracker(),view=newCanState()
+  t.query={seq:123,at:0}
+  const raw=new Uint8Array(64)
+  new DataView(raw.buffer).setUint32(24,0xf1234567,true)
+  t.stats(view,122,raw)
+  t.stats(view,123,raw.slice(0,63))
+  assert.equal(view.updated,0)
+  t.stats(view,123,raw)
+  assert.equal(view.counters[6],0xf1234567)
+  t.query={seq:124,at:0}
+  t.expire(view,2000)
+  assert.ok(view.stale)
+  const s={config:{mode:4,usbEnd:true},peer:{mode:4,usbEnd:false},status:{fw:'2.0.5',viaUSB:true},remote:{fw:'2.0.4'}}
+  assert.ok(!hasReceipts(s))
+  s.remote.fw='2.0.5'
+  assert.ok(hasReceipts(s))
+  s.config.mode=6
+  s.status.fw='2.0.4'
+  assert.ok(!hasReceipts(s))
+})
 test('checksums use the designated presets and little-endian suffixes',()=>{
   const bytes=encoder.encode('123456789')
   const expected=['','F4','37 4B','26 39 F4 CB','DD','31']

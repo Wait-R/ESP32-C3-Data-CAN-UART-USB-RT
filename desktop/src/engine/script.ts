@@ -80,6 +80,8 @@ export async function install() {
       send: (data: string | number[]) =>
         hub.send(get(), typeof data === 'string' ? utf.encode(data) : Uint8Array.from(data)),
       sendCan: (frame: hub.CanFrame) => hub.sendCan(get(), frame),
+      canStatus: () => get().can,
+      queryCan: () => hub.queryCan(get()),
       setParams: (local: Partial<hub.Config>, peer?: Partial<hub.Config>) => {
         const s = get()
         if (!s.config || (peer && !s.peer)) throw Error('请先读取目标配置')

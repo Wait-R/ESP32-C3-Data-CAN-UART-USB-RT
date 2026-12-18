@@ -17,6 +17,8 @@ export const op = {
   test: 14,
   bytes: 32,
   can: 33,
+  canResult: 34,
+  canStats: 35,
 }
 const magic = Uint8Array.of(0xc3, 0x7a, 0x4c, 0x32, 0xa5, 0x5a, 0x81, 0x7e)
 export const gate = Uint8Array.of(
@@ -130,6 +132,7 @@ export class Decoder {
       const n = v.getUint16(i + 12, true)
       // Ignore unrelated headers before waiting for a body on an unclassified byte stream.
       if (n > 1024 || (buf[i + 9] === op.can && (n < 6 || n > 14)) ||
+          (buf[i + 9] === op.canResult && n !== 1) || (buf[i + 9] === op.canStats && n !== 64) ||
           (canOnly && (buf[i + 9] !== op.can || v.getUint16(i + 10, true) !== 0))) {
         i++
         continue

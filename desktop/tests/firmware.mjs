@@ -34,7 +34,9 @@ const fixture = await build({
       if(cmd==='bridge_status')return ''
       if(cmd!=='serial_write')throw Error('Unhandled '+cmd)
       window.writes++
-      const out=await window.c3pipe(args.path,args.data)
+      const fail=window.failTx && args.data[9]===33
+      const out=await window.c3pipe(args.path,args.data,fail)
+      if(window.hideResult && args.data[9]===33)return
       if(args.data[9]===4 && window.onLeave){
         out[0].push(...window.onLeave)
         window.onLeave=null
@@ -58,8 +60,8 @@ try {
   page.setDefaultTimeout(7000)
   const errors = []
   page.on('pageerror', (e) => errors.push(e))
-  await page.exposeFunction('c3pipe', async (path, data) => {
-    device.stdin.write((path === 'COM41' ? 'A' : 'B') + Buffer.from(data).toString('hex') + '\n')
+  await page.exposeFunction('c3pipe', async (path, data, fail) => {
+    device.stdin.write((fail ? 'F' : path === 'COM41' ? 'A' : 'B') + Buffer.from(data).toString('hex') + '\n')
     const { done, value } = await lines.next()
     assert.equal(done, false)
     return value.split(' ').map((s) => Array.from(Buffer.from(s, 'hex')))
@@ -150,6 +152,17 @@ try {
   )
   assert.equal(await page.evaluate(() => window.writes), n)
   await call('enter', a)
+  await call('setParams', a, {mode:4,usbEnd:true}, {mode:4,usbEnd:false,listen:false})
+  await call('exit', a)
+  const remoteTicket = await call('sendCan',a,frame)
+  assert.ok(remoteTicket>0)
+  await call('queryCan',a)
+  const remoteView=await call('canStatus',a)
+  assert.equal(remoteView.ok,1)
+  assert.equal(remoteView.recent[0].seq,remoteTicket)
+  assert.deepEqual(remoteView.counters.slice(0,3),[1,1,0])
+  console.log('PASS desktop M04 ticket and remote controller counters through both C nodes')
+  await call('enter', a)
   await call('setParams', a, {mode:6,listen:false})
   const beforeLeave = (await call('state', a)).rx
   await page.evaluate(bytes => { window.onLeave=bytes }, wire)
@@ -169,6 +182,37 @@ try {
   assert.equal((await call('state', a)).rx-rx, 14)
   assert.deepEqual((await call('log', a)).at(-1).frame, frame)
   console.log('PASS confirmed M06 keeps its CAN payload accounting and script decoding')
+  const txBefore=(await call('state',a)).tx
+  const seq=await call('sendCan',a,frame)
+  assert.ok(seq>0)
+  await call('queryCan',a)
+  const view=await call('canStatus',a)
+  assert.deepEqual([view.written,view.ok,view.failed,view.pending],[1,1,0,0])
+  assert.equal(view.recent[0].seq,seq)
+  assert.deepEqual(view.counters.slice(0,3),[1,1,0])
+  assert.equal((await call('state',a)).tx-txBefore,14)
+  assert.equal((await call('state',a)).rx-rx,14)
+  await page.locator('.results .ok').first().waitFor()
+  await page.locator('.results .device summary').click()
+  await page.locator('.metrics').waitFor()
+  await page.evaluate(()=>{window.failTx=true})
+  await call('sendCan',a,frame)
+  await call('queryCan',a)
+  await page.locator('.results .failed').first().waitFor()
+  const failed=await call('canStatus',a)
+  assert.equal(failed.failed,1)
+  assert.equal(failed.counters[6],1)
+  assert.deepEqual(failed.counters.slice(0,3),[2,1,1])
+  assert.equal((await call('state',a)).rx-rx,14)
+  if(process.env.C3_SHOTS)await page.screenshot({path:process.env.C3_SHOTS+'/results.png',fullPage:true})
+  await page.evaluate(()=>{window.hideResult=true;window.failTx=false})
+  await call('sendCan',a,frame)
+  assert.equal((await call('canStatus',a)).pending,1)
+  await page.evaluate(()=>window.drop('COM41'))
+  const interrupted=await call('canStatus',a)
+  assert.equal(interrupted.unknown,1)
+  assert.equal(interrupted.ready,false)
+  console.log('PASS M06 receipt, live counters, traffic isolation and lost-port cancellation')
   await call('disconnect', a)
   await call('disconnect', b)
   assert.deepEqual(errors, [])

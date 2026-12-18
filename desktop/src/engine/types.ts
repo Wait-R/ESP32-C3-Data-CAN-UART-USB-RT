@@ -55,6 +55,7 @@ export type Test = {
   reconnect: number
 }
 export type Session = {
+  can: import('./can.ts').CanState
   path: string
   label: string
   state: 'connecting' | 'open' | 'lost'

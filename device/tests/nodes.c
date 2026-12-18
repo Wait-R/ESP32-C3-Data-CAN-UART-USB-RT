@@ -148,6 +148,8 @@ static void run(unsigned ms)
         for (unsigned i = 0; i < online; i++) {
             pick(i);
             if (me.tx_pending) {
+                if (me.tx_fail)
+                    c3_can_fault(C3_CAN_NO_ACK, 1, now);
                 c3_can_complete(me.tx_fail ? -1 : 1, now);
                 me.tx_pending = false;
             }
@@ -458,6 +460,47 @@ static void duplex_uart(void)
     puts("PASS M05 simultaneous traffic, blocked UART, independent USB drain and partial purge");
 }
 
+// Exercise mixed DATA, radio ACKs, CAN receipts and polling on one M04 link.
+static void can_duplex(void)
+{
+    unsigned before = B.count;
+    A.n = 0;
+    for (unsigned i = 0; i < 1000; ++i) {
+        uint8_t p[32], data[14] = {0, 8};
+        wr32(data + 2, i);
+        c3_input(C3_USB, p, frame(p, CAN_FRAME, i + 1, data, 14), now);
+        if (i % 100 == 0)
+            c3_input(C3_USB, p, frame(p, CAN_STATS, 2000 + i, NULL, 0), now);
+        pick(1);
+        C3Can reply = {.id = 1000 + i, .dlc = 8};
+        c3_can(&reply, now);
+        run(10);
+        assert(B.count == before + i + 1 && B.can.id == i);
+    }
+    run(500);
+    unsigned rx = 0, tickets = 0, stats = 0;
+    for (unsigned off = 0; off < A.n;) {
+        const uint8_t *p = A.data + off;
+        assert(A.n - off >= 18);
+        unsigned n = rd16(p + 12);
+        assert(n + 18 <= A.n - off && rd32(p + 14 + n) == checksum(p + 8, n + 6));
+        if (p[9] == CAN_FRAME) {
+            assert(n == 14 && rd32(p + 16) == 1000 + rx);
+            rx++;
+        } else if (p[9] == CAN_RESULT) {
+            assert(n == 1 && p[14] == TX_OK && rd16(p + 10) == tickets + 1);
+            tickets++;
+        } else {
+            assert(p[9] == CAN_STATS && n == 64 && rd16(p + 10) == 2000 + 100 * stats);
+            stats++;
+        }
+        off += n + 18;
+    }
+    assert(rx == 1000 && tickets == 1000 && stats == 10);
+    A.n = 0;
+    puts("PASS M04 1000 duplex pairs / 10 ms with 1000 ordered receipts and 10 counter responses");
+}
+
 static void paths(void)
 {
     C3Can f = {.id = 0x18eff3aa, .ext = 1, .dlc = 8, .data = {1, 2, 3, 4, 5, 6, 7, 8}};
@@ -522,6 +565,7 @@ static void paths(void)
     assert(rd32(A.data + 14 + 4 * CAN_OK) == 102);
     A.n = 0;
     puts("PASS M04 remote success/failure tickets, lost radio ACK, no duplicate CAN TX, remote counters");
+    can_duplex();
     cfg_now.mode = 5;
     input(0, "usb");
     run(10);
@@ -786,6 +830,8 @@ static int pipe_session(void)
             host[len++] = byte;
         A.n = B.n = 0;
         pick(side);
+        // F injects a missing ACK and failed completion for this virtual USB request.
+        me.tx_fail = line[0] == 'F';
         for (unsigned i = 0; i < len; i++)
             c3_input(side ? C3_UART : C3_USB, host + i, 1, now);
         run(720);

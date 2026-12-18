@@ -1,4 +1,6 @@
-# C3Link 2.0.2 桌面端
+# C3Link 2.0.3 桌面端
+
+2.0.3 支持固件 2.0.5 的 CAN 逐帧回执及统计，修复退出配置时的接收空窗。使用方式、兼容性与脚本接口见 [CAN 助手](../CAN.md)。以下为历史版本说明与构建方法。
 
 2.0.2 对应固件 2.0.2。固件仍兼容 2.0 有线协议。新上位机需要 2.0.2 固件才能显示“无线已关闭”和新增 CAN 故障事件；旧固件下这两类信息不显示，其余功能按旧行为工作。若板卡仍是 2.0.1 或更早固件，2.0.2 上位机不会给出射频关闭标记，这不代表射频已经关闭，请先升级固件。
 
@@ -10,11 +12,11 @@
 
 ### 自带 WebView2 的版本
 
-- Windows 11 直接试用时，打开 `C3Link_2.0.2_x64-Portable-WebView2` 目录中的 `C3Link.exe`。在其他电脑上请把 `C3Link_2.0.2_x64-WebView2.zip` 完整解压到本机可写目录，ZIP 根目录为 `C3Link_2.0.2_x64-Portable-WebView2`。保留 `WebView2` 目录和 `WebView2Loader.dll`。应用优先使用系统已安装的 WebView2，未检测到时使用包内固定版本。便携版的配置和临时文件保存在程序旁的 `UserData` 目录，转发时请使用原始 ZIP 的全新解压目录。
-- 2.0.2 未生成独立的 `-offline-setup.exe`；需要自带运行时的安装包时，可按下方“自带 WebView2 的打包方式”自行生成。当前发布的自带运行时文件是约 459 MB 的 `C3Link_2.0.2_x64-WebView2.zip`，摘要见同名 `.sha256` 文件。尚未在未安装 WebView2 的干净 Windows 10 机器上验收。
+- Windows 11 直接试用时，打开 `C3Link_2.0.3_x64-Portable-WebView2` 目录中的 `C3Link.exe`。在其他电脑上请把 `C3Link_2.0.3_x64-WebView2.zip` 完整解压到本机可写目录，ZIP 根目录为 `C3Link_2.0.3_x64-Portable-WebView2`。保留 `WebView2` 目录和 `WebView2Loader.dll`。应用优先使用系统已安装的 WebView2，未检测到时使用包内固定版本。便携版的配置和临时文件保存在程序旁的 `UserData` 目录，转发时请使用原始 ZIP 的全新解压目录。
+- 2.0.3 未生成独立的 `-offline-setup.exe`；需要自带运行时的安装包时，可按下方“自带 WebView2 的打包方式”自行生成。本地生成的自带运行时文件约 460 MB 的 `C3Link_2.0.3_x64-WebView2.zip`，摘要见同名 `.sha256` 文件。尚未在未安装 WebView2 的干净 Windows 10 机器上验收。
 - 便携压缩包请勿放在网络共享盘运行。Windows 10 的解压目录可能需要额外的应用容器读取权限。详见 [微软 WebView2 分发说明](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution)。
 
-### 轻量版本
+### 轻量版本（2.0.2 历史包）
 
 以下两种小体积版本要求电脑已安装 WebView2 Runtime。
 
