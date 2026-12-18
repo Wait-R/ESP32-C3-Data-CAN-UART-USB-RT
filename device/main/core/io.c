@@ -301,7 +301,7 @@ static void raw(unsigned port, const uint8_t *b, unsigned n)
  *
  * 非本端管理会话、且端口未做协议封装时，仅允许类型为 ENTER；读取到长度
  * 后拒绝超过 1024 字节、七位模式超过 110 字节负载、以及 ENTER 负载不在
- * 16～48 字节的帧。完整帧还需校验 CRC。通过后清空解析缓存：端口启用协议
+ * 16～48 字节的帧。完整帧还需校验 CRC。通过后消费该帧并保留尾部数据。端口启用协议
  * 封装且类型为业务块时直接送到 ingest()（BYTES 或 CAN_FRAME，长度不超过 PAYLOAD）；
  * 其他情况仅在本主机配置会话中或类型为 ENTER 时交给 command()。
  *
@@ -332,23 +332,37 @@ static void parse(unsigned port, Parser *p)
         if (n < 14)
             return;
         unsigned len = rd16(b + 12);
+        if (port == C3_USB && can_mode() && b[9] == CAN_FRAME && (len < 6 || len > 14)) {
+            c3_fault(0, 1, g.now);
+            goto miss;
+        }
         if (len > 1024 || (low && len + 18 > sizeof tmp) || (b[9] == ENTER && (len < 16 || len > 48)))
             goto miss;
         if (n < len + 18)
             return;
-        if (checksum(b + 8, len + 6) != rd32(b + 14 + len))
+        if (checksum(b + 8, len + 6) != rd32(b + 14 + len)) {
+            if (port == C3_USB && can_mode() && b[9] == CAN_FRAME)
+                c3_fault(0, 1, g.now);
             goto miss;
+        }
         uint8_t k = b[9];
         // Transparent traffic is reserved only by the full gate. A matching gate
         // with an incorrect password is still a private management request.
         if (k == ENTER && !g.host && !framed(port) && !enter_gate_matches(b + 14, len))
             goto miss;
-        p->n = 0;
+        unsigned consumed = (len + 18) * factor;
         if ((k == BYTES || k == CAN_FRAME) && framed(port) && len <= PAYLOAD)
             ingest(port, k, b + 14, len);
         else if (k == ENTER || g.host)
             command(port, k, rd16(b + 10), b + 14, len);
-        return;
+        // A management command may already have purged the parser.
+        if (p->n <= consumed) {
+            p->n = 0;
+            return;
+        }
+        p->n -= consumed;
+        memmove(p->data, p->data + consumed, p->n);
+        continue;
     miss:
         raw(port, p->data, 1);
         memmove(p->data, p->data + 1, --p->n);

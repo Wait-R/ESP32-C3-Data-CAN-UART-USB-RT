@@ -8,6 +8,7 @@
  * CAN 接收中断只把帧送入 48 槽队列，CAN 发送通过 transmitting 保证同时
  * 只有一帧在途。USB 连接状态在此做 40 ms 去抖后通知核心。
  */
+#ifndef C3_WIRED_TEST
 #include "platform.h"
 
 #include <stdatomic.h>
@@ -21,6 +22,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "hal/uart_ll.h"
+#endif
 
 #define TRAFFIC UART_NUM_1
 #define UART_TX GPIO_NUM_5
@@ -318,7 +320,7 @@ void wired_init(void)
  * 接收阈值设为 64 字节、接收超时设为 2 个符号；然后停止 CAN 节点、保存
  * 新配置，并在需要且核心未暂停时启动 CAN。若核心正处于过温/对端过温等
  * 暂停状态，则只记录配置并保持节点停止，待恢复后由 poll_bus() 按需重建。
- * @return UART 配置成功且 CAN 能启动（或无需启动）时返回 true。
+ * @return UART 配置成功时返回 true。CAN 创建失败单独记事件，由 poll_bus 重试。
  */
 bool wired_apply(const C3Config *cfg)
 {
@@ -340,7 +342,10 @@ bool wired_apply(const C3Config *cfg)
     }
     stop_bus();
     current = *cfg;
-    return !bus_selected() || c3_paused() || start_bus(clock_ms());
+    // A transient TWAI failure must not set g.fault: that latch pauses poll_bus itself.
+    if (bus_selected() && !c3_paused())
+        start_bus(clock_ms());
+    return true;
 }
 
 /**

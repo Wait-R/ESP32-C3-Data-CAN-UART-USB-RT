@@ -16,5 +16,10 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot 'nodes
 if ($LASTEXITCODE) { throw 'C test build failed' }
 & $bin
 if ($LASTEXITCODE) { throw 'Device tests failed' }
+$wiredBin = Join-Path $build 'wired-test.exe'
+gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot 'wired_test.c') $files -o $wiredBin
+if ($LASTEXITCODE) { throw 'TWAI host test build failed' }
+& $wiredBin
+if ($LASTEXITCODE) { throw 'TWAI host tests failed' }
 node --experimental-strip-types (Join-Path $PSScriptRoot 'interop.mjs') $bin
 if ($LASTEXITCODE) { throw 'Protocol tests failed' }
