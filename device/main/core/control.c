@@ -15,6 +15,11 @@
 static const uint8_t gate[] = {0x1b, 0xf2, 0x65, 0x96, 0xe7, 0x04, 0x21, 0x3a,
                                0xb8, 0x09, 0x17, 0xc5, 0x30, 0xdf, 0x77, 0x94};
 
+bool enter_gate_matches(const uint8_t *data, unsigned n)
+{
+    return n >= sizeof gate && n <= sizeof gate + 32 && !memcmp(data, gate, sizeof gate);
+}
+
 /**
  * @brief 解码并校验 52 字节有线配置。
  *
@@ -109,7 +114,7 @@ static void snapshot(uint8_t *p)
     wr16(p + 14, g.temp);
     wr16(p + 16, g.stats.peak);
     p[18] = 0x20;
-    p[19] = 2;
+    p[19] = 3;
     wr32(p + 20, age(g.boot) / 1000);
     wr32(p + 24, g.rx);
     wr32(p + 28, g.tx);
@@ -339,7 +344,7 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
     unsigned code = 0, len = 0;
     uint8_t buf[SNAP] = {0};
     if (k == ENTER) {
-        if (n < 16 || n > 48 || memcmp(data, gate, 16))
+        if (!enter_gate_matches(data, n))
             return;
         if (g.guest || g.delayed || (g.host && g.port != port))
             code = 6;

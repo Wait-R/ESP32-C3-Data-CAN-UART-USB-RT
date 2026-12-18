@@ -345,6 +345,7 @@ void remote_req(uint32_t id, const uint8_t *data, unsigned n);
 void remote_reply(uint32_t id, const uint8_t *data, unsigned n);
 /** @brief 处理一条有线管理命令并准备应答。 */
 void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigned n);
+bool enter_gate_matches(const uint8_t *data, unsigned n);
 /** @brief 序列化管理帧（9 字节头 + 命令/序号/长度 + 负载 + CRC）。 */
 unsigned frame(uint8_t *out, uint8_t k, uint16_t id, const uint8_t *b, unsigned n);
 /** @brief 把业务负载放入目标端口输出队列（或本地直通回送）。 */

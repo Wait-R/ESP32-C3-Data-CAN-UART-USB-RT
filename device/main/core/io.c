@@ -332,6 +332,10 @@ static void parse(unsigned port, Parser *p)
         if (checksum(b + 8, len + 6) != rd32(b + 14 + len))
             goto miss;
         uint8_t k = b[9];
+        // Transparent traffic is reserved only by the full gate. A matching gate
+        // with an incorrect password is still a private management request.
+        if (k == ENTER && !g.host && !framed(port) && !enter_gate_matches(b + 14, len))
+            goto miss;
         p->n = 0;
         if ((k == BYTES || k == CAN_FRAME) && framed(port) && len <= PAYLOAD)
             ingest(port, k, b + 14, len);

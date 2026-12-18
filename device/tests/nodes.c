@@ -389,6 +389,33 @@ static void packet_uart(bool seven_bits)
     g.uart7 = false;
 }
 
+// A valid CRC and ENTER opcode do not reserve a byte sequence without the gate.
+static void transparent_gate(unsigned port, bool seven)
+{
+    uint8_t wrong[sizeof key], encoded[96], wire_bytes[192];
+    memcpy(wrong, key, sizeof key);
+    wrong[sizeof wrong - 1] ^= 1;
+    unsigned n = frame(encoded, ENTER, 12, wrong, sizeof wrong);
+    unsigned len = 0;
+    wire_bytes[len++] = 0x31;
+    for (unsigned i = 0; i < n; ++i) {
+        if (seven) {
+            wire_bytes[len++] = 0x40 | (encoded[i] >> 4);
+            wire_bytes[len++] = 0x50 | (encoded[i] & 15);
+        } else
+            wire_bytes[len++] = encoded[i];
+    }
+    wire_bytes[len++] = 0x32;
+    g.uart7 = seven;
+    A.n = 0;
+    for (unsigned i = 0; i < len; ++i)
+        c3_input(port, wire_bytes + i, 1, now);
+    run(120);
+    assert(!g.host && A.port == port && A.n == len && !memcmp(A.data, wire_bytes, len));
+    g.uart7 = false;
+    A.n = 0;
+}
+
 static void paths(void)
 {
     C3Can f = {.id = 0x18eff3aa, .ext = 1, .dlc = 8, .data = {1, 2, 3, 4, 5, 6, 7, 8}};
@@ -455,6 +482,10 @@ static void paths(void)
     c3_input(C3_UART, repeated, sizeof repeated, now);
     run(120);
     assert(A.n == sizeof repeated && !memcmp(A.data, repeated, sizeof repeated));
+    transparent_gate(C3_USB, false);
+    transparent_gate(C3_UART, false);
+    transparent_gate(C3_UART, true);
+    puts("PASS transparent USB and 8/7-bit UART preserve ENTER lookalikes with a wrong gate");
     g.uart7 = true;
     A.n = 0;
     unsigned len = frame(host, ENTER, 1, key, sizeof key);
