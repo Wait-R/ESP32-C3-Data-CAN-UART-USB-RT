@@ -95,6 +95,22 @@ typedef struct {
 typedef struct {
     unsigned out, used;
 } OutputCursor;
+
+// CAN and byte-stream modes are mutually exclusive. Each direction can hold
+// the maximum 4 KiB USB read burst (171 minimum-size frames including a prefix).
+enum { CAN_DEPTH = 192 };
+typedef struct {
+    uint32_t stamp;
+    uint8_t n, data[14];
+} CanEntry;
+typedef struct {
+    CanEntry tx[CAN_DEPTH], rx[CAN_DEPTH];
+} CanStorage;
+_Static_assert(sizeof(CanStorage) <= sizeof(Block) * DOWN, "CAN storage exceeds shared RAM");
+typedef struct {
+    OutputCursor tx, rx;
+    uint8_t wire[32], n, off;
+} CanQueues;
 /**
  * @brief 单个输入端口（UART1/USB）的管理帧/透明流共用解析缓存。
  *
@@ -234,7 +250,12 @@ typedef struct {
     uint32_t epoch, seen, next_seq, last_seq, radio_at, probe_id, sent_seq, ack_seq;
     uint8_t sent_kind; /**< 最近提交无线帧的类型，用于发送失败时判断是否 DATA。 */
     /** M05 不发送无线业务，复用 up 存储待写 UART 的块。切换模式时先清空全部队列。 */
-    Block up[UP], down[DOWN];
+    Block up[UP];
+    union {
+        Block down[DOWN];
+        CanStorage can;
+    };
+    CanQueues cq;
     unsigned first; /**< up 队首下标。 */
     unsigned count; /**< up 队列项数。 */
     OutputCursor output, local_uart;
@@ -337,6 +358,9 @@ bool air(unsigned k, uint32_t seq, const uint8_t *body, unsigned n);
 void radio_tick(void);
 /** @brief 推进输入解析超时、管理应答写出和下行队列输出。 */
 void wire_tick(void);
+bool can_enqueue(unsigned port, const uint8_t *body, unsigned n);
+void can_tick(void);
+void can_purge(void);
 /** @brief 处理配置会话超时和远端配置请求超时。 */
 void control_tick(void);
 /** @brief 退出本端配置会话并延迟恢复有线配置。 */

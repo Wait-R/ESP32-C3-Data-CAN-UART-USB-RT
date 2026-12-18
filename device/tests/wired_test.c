@@ -170,7 +170,8 @@ static uint32_t clock_ms(void) { return now; }
 #define usb_serial_jtag_driver_uninstall() 0
 #define usb_serial_jtag_wait_tx_done(t) 0
 #define usb_serial_jtag_is_connected() true
-#define usb_serial_jtag_write_bytes(b, n, t) wire(C3_USB, b, n)
+static size_t usb_limit = 1024;
+#define usb_serial_jtag_write_bytes(b, n, t) wire(C3_USB, b, (n) < usb_limit ? (n) : usb_limit)
 #define usb_serial_jtag_read_bytes(b, n, t) read_usb(b, n)
 #define uart_param_config(h, c) ((void)(c), 0)
 #define uart_driver_install(u, a, b, c, q, f) (*(q) = 1, 0)
@@ -294,5 +295,67 @@ int main(void)
     }
     assert(g.stats.errors >= 5);
     puts("PASS wired M06 duplex, corrupt length/CRC followed by two valid frames");
+    for (unsigned i = 0; i < 32; ++i) {
+        rx_in(i);
+        usb_in(i);
+        c3_input(C3_USB, usb_buf, usb_n, now);
+        usb_n = 0;
+    }
+    for (unsigned i = 0; i < 32; ++i) {
+        tick_hw(1);
+        assert(pending && pending->header.id == i);
+        complete_tx(true);
+    }
+    tick_hw(1);
+    assert(A.n == 32 * 32);
+    for (unsigned i = 0; i < 32; ++i)
+        assert(rd32(A.data + i * 32 + 16) == i);
+    A.n = 0;
+    usb_in(100);
+    tick_hw(1);
+    usb_in(101);
+    rx_in(77);
+    tick_hw(500);
+    assert(pending && pending->header.id == 100 && A.n == 32 && rd32(A.data + 16) == 77);
+    complete_tx(true);
+    tick_hw(1);
+    assert(pending && pending->header.id == 101);
+    complete_tx(true);
+    A.n = 0;
+    usb_limit = 0;
+    rx_in(78);
+    tick_hw(1);
+    usb_in(102);
+    tick_hw(500);
+    assert(pending && pending->header.id == 102 && !A.n);
+    complete_tx(true);
+    usb_limit = 3;
+    tick_hw(1);
+    assert(A.n == 3);
+    usb_limit = 0;
+    unsigned before = g.stats.drops;
+    for (unsigned i = 0; i < CAN_DEPTH + 1; ++i) {
+        rx_in(i);
+        tick_hw(1);
+    }
+    assert(g.stats.drops == before + 1);
+    usb_limit = 1024;
+    tick_hw(50);
+    assert(A.n == 32 * (CAN_DEPTH + 1) && rd32(A.data + 16) == 78);
+    for (unsigned i = 0; i <= CAN_DEPTH; ++i) {
+        const uint8_t *p = A.data + i * 32;
+        assert(rd32(p + 28) == checksum(p + 8, 20));
+        if (i)
+            assert(rd32(p + 16) == i);
+    }
+    A.n = 0;
+    usb_limit = 0;
+    cfg_now.reliable = 0;
+    rx_in(99);
+    tick_hw(150);
+    usb_limit = 1024;
+    tick_hw(1);
+    assert(!A.n && !g.cq.rx.used);
+    puts("PASS 32-frame bursts, independent CAN/USB stalls, partial writes, overflow and realtime expiry");
     return 0;
 }

@@ -191,8 +191,9 @@ bool save_config(const C3Config *c)
  */
 void purge(bool rotate)
 {
+    can_purge();
     for (unsigned i = 0; i < g.count; i++)
-        lost(g.up[(g.first + i) % UP].n, PURGED);
+        lost(g.up[(g.first + i) % UP].kind == CAN_FRAME ? 1 : g.up[(g.first + i) % UP].n, PURGED);
     for (unsigned i = 0; i < g.local_uart.used; i++) {
         Block *d = &g.up[(g.local_uart.out + i) % UP];
         lost(d->n - d->off, PURGED);

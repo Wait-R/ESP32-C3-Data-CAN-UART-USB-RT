@@ -107,7 +107,7 @@ void dequeue(bool drop)
     if (!g.count)
         return;
     if (drop)
-        lost(g.up[g.first].n, OVERFLOW);
+        lost(g.up[g.first].kind == CAN_FRAME ? 1 : g.up[g.first].n, OVERFLOW);
     g.first = (g.first + 1) % UP;
     g.count--;
 }
@@ -154,7 +154,9 @@ bool deliver(uint8_t k, const uint8_t *b, unsigned n, unsigned src)
         port = src == C3_USB ? C3_CAN : C3_USB;
     if (cfg_now.mode == 7)
         port = src;
-    if (!port || (port == C3_CAN && cfg_now.listen)) {
+    if (k == CAN_FRAME)
+        return can_enqueue(port, b, n);
+    if (!port) {
         lost(n, IO_ERROR);
         return true;
     }
@@ -441,6 +443,10 @@ void wire_tick(void)
     }
     if (c3_paused())
         return;
+    if (can_mode()) {
+        can_tick();
+        return;
+    }
     if (g.local_uart.used)
         drain(&g.local_uart, g.up, UP);
     drain(&g.output, g.down, DOWN);
@@ -455,26 +461,14 @@ static void drain(OutputCursor *q, Block *slots, unsigned capacity)
             pop(q, capacity);
             continue;
         }
-        if (d->port == C3_CAN) {
-            C3Can f = {.id = rd32(d->data + 2),
-                       .ext = d->data[0] & 1,
-                       .rtr = d->data[0] >> 1,
-                       .dlc = d->data[1]};
-            if (!f.rtr)
-                memcpy(f.data, d->data + 6, f.dlc);
-            if (!g.h->can(&f))
-                break;
-        } else {
-            // The length and CRC must be final before the first USB write. Once
-            // sealed, a short write retries the same bytes, never a rebuilt frame.
-            if (framed(d->port) && !d->started) {
-                d->n = seal_frame(d->data, d->kind, 0, d->n);
-                d->started = true;
-            }
-            d->off += g.h->write(d->port, d->data + d->off, d->n - d->off);
-            if (d->off < d->n)
-                break;
+        // A short write retries the same bytes, never a rebuilt frame.
+        if (framed(d->port) && !d->started) {
+            d->n = seal_frame(d->data, d->kind, 0, d->n);
+            d->started = true;
         }
+        d->off += g.h->write(d->port, d->data + d->off, d->n - d->off);
+        if (d->off < d->n)
+            break;
         unsigned bytes = d->n - (framed(d->port) ? 18 : 0);
         g.tx += bytes;
         activity(bytes);
