@@ -27,7 +27,10 @@ enum {
     PING,      /**< 保活。 */
     TEST,      /**< 读取 44 字节测试报告。 */
     BYTES = 32, /**< 业务块：UART1/USB 原始字节流。 */
-    CAN_FRAME   /**< 业务块：压缩的经典 CAN 报文。 */
+    CAN_FRAME,  /**< 33，经典 CAN 报文，USB 非零序号请求发送回执。 */
+    CAN_RESULT, /**< 34，控制器结果。 */
+    CAN_STATS,  /**< 35，CAN 端运行计数。 */
+    CAN_TRACK   /**< 36，M04 无线侧带 USB 序号的 CAN 报文。 */
 };
 /** @brief ESP-NOW 无线消息类型；128 及以上为广播配对消息。 */
 enum {
@@ -101,15 +104,29 @@ typedef struct {
 enum { CAN_DEPTH = 192 };
 typedef struct {
     uint32_t stamp;
+    uint16_t ticket;
     uint8_t n, data[14];
 } CanEntry;
 typedef struct {
+    uint16_t ticket;
+    uint8_t result;
+} CanResult;
+enum {
+    CAN_SUBMITTED, CAN_OK, CAN_FAILED, CAN_RECEIVED, CAN_RX_LOST, CAN_TX_LOST,
+    CAN_ACK_ERR, CAN_BIT_ERR, CAN_FORMAT_ERR, CAN_BUS_OFF, CAN_ARB, CAN_START_ERR,
+    CAN_OTHER_ERR, CAN_RECOVERED, CAN_INVALID, CAN_ABORTED, CAN_COUNTERS
+};
+enum { TX_OK, TX_FAILED, TX_LISTEN, TX_FULL, TX_EXPIRED, TX_ABORTED };
+typedef struct {
     CanEntry tx[CAN_DEPTH], rx[CAN_DEPTH];
+    CanResult results[CAN_DEPTH];
 } CanStorage;
 _Static_assert(sizeof(CanStorage) <= sizeof(Block) * DOWN, "CAN storage exceeds shared RAM");
 typedef struct {
-    OutputCursor tx, rx;
-    uint8_t wire[32], n, off;
+    OutputCursor tx, rx, results;
+    uint16_t active, stats_id;
+    uint8_t stats[4 * CAN_COUNTERS], wire[18 + 4 * CAN_COUNTERS], n, off;
+    bool prefer_rx;
 } CanQueues;
 /**
  * @brief 单个输入端口（UART1/USB）的管理帧/透明流共用解析缓存。
@@ -256,6 +273,7 @@ typedef struct {
         CanStorage can;
     };
     CanQueues cq;
+    uint32_t can_counts[CAN_COUNTERS]; // volatile across reboots, outside persistent Stats
     unsigned first; /**< up 队首下标。 */
     unsigned count; /**< up 队列项数。 */
     OutputCursor output, local_uart;
@@ -358,7 +376,11 @@ bool air(unsigned k, uint32_t seq, const uint8_t *body, unsigned n);
 void radio_tick(void);
 /** @brief 推进输入解析超时、管理应答写出和下行队列输出。 */
 void wire_tick(void);
-bool can_enqueue(unsigned port, const uint8_t *body, unsigned n);
+bool valid_can(const uint8_t *body, unsigned n);
+bool can_enqueue(unsigned port, const uint8_t *body, unsigned n, uint16_t ticket);
+void can_usb(uint8_t kind, uint16_t ticket, const uint8_t *body, unsigned n);
+bool can_remote(uint8_t kind, const uint8_t *body, unsigned n);
+void enqueue_air(unsigned src, unsigned kind, const uint8_t *body, unsigned n);
 void can_tick(void);
 void can_purge(void);
 /** @brief 处理配置会话超时和远端配置请求超时。 */

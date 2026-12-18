@@ -10,6 +10,7 @@ typedef struct {
     unsigned nv_len[2], size;
     uint8_t rgb[3];
     C3Can can;
+    bool tx_pending, tx_fail;
     bool reboot, bound, enc, powered;
     unsigned starts;
     uint8_t peer[6], key[16];
@@ -86,12 +87,16 @@ static size_t wire(unsigned port, const uint8_t *p, size_t n)
 }
 static bool bus(const C3Can *f)
 {
+    if (me.tx_pending)
+        return false;
+    me.tx_pending = true;
     me.can = *f;
     me.count++;
     return true;
 }
 static void flush(void)
 {
+    me.tx_pending = false;
 }
 static void color(uint8_t r, uint8_t v, uint8_t b)
 {
@@ -132,6 +137,7 @@ static void boot(unsigned i)
     pick(i);
     const uint8_t mac[] = {2, 1, 2, 3, 4, (uint8_t)i};
     me.size = me.n = me.count = 0;
+    me.tx_pending = false;
     me.powered = me.bound = false;
     c3_init(&hal, mac, now);
 }
@@ -141,6 +147,10 @@ static void run(unsigned ms)
         now++;
         for (unsigned i = 0; i < online; i++) {
             pick(i);
+            if (me.tx_pending) {
+                c3_can_complete(me.tx_fail ? -1 : 1, now);
+                me.tx_pending = false;
+            }
             c3_tick(now);
             if (!me.size)
                 continue;
@@ -491,6 +501,27 @@ static void paths(void)
     run(40);
     assert(B.count == 101 && B.can.rtr);
     A.n = 0;
+    uint8_t msg[32], body[6] = {3, 8};
+    wr32(body + 2, f.id);
+    for (unsigned i = 0; i < 2; i++) {
+        B.tx_fail = i;
+        drop_kind = ACK;
+        unsigned n = frame(msg, CAN_FRAME, 0x2200 + i, body, sizeof body);
+        c3_input(C3_USB, msg, n, now);
+        run(300);
+        assert(B.count == 102 + i && B.can.rtr);
+        assert(A.n == 19 && A.data[9] == CAN_RESULT && rd16(A.data + 10) == 0x2200 + i);
+        assert(A.data[14] == (i ? TX_FAILED : TX_OK));
+        A.n = 0;
+    }
+    B.tx_fail = false;
+    c3_input(C3_USB, msg, frame(msg, CAN_STATS, 77, NULL, 0), now);
+    run(80);
+    assert(A.n == 18 + 4 * CAN_COUNTERS && A.data[9] == CAN_STATS && rd16(A.data + 10) == 77);
+    assert(rd32(A.data + 14 + 4 * CAN_SUBMITTED) == 103 && rd32(A.data + 14 + 4 * CAN_FAILED) == 1);
+    assert(rd32(A.data + 14 + 4 * CAN_OK) == 102);
+    A.n = 0;
+    puts("PASS M04 remote success/failure tickets, lost radio ACK, no duplicate CAN TX, remote counters");
     cfg_now.mode = 5;
     input(0, "usb");
     run(10);

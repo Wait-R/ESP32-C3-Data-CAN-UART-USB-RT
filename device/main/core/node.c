@@ -109,6 +109,10 @@ void c3_can_fault(C3CanFault kind, unsigned count, uint32_t now)
     if (!count)
         return;
     g.now = g.blink = now;
+    static const uint8_t counter[] = {CAN_ACK_ERR, CAN_BIT_ERR, CAN_FORMAT_ERR, CAN_BUS_OFF,
+                                      CAN_ARB, CAN_START_ERR, CAN_FAILED, CAN_OTHER_ERR};
+    if ((unsigned)kind < sizeof counter)
+        g.can_counts[counter[kind]] += count;
     if (kind == C3_CAN_TX_ERROR)
         g.stats.drops += count;
     else
@@ -139,6 +143,7 @@ static void save_stats(void)
  */
 void clear_stats(void)
 {
+    memset(g.can_counts, 0, sizeof g.can_counts);
     memset(&g.stats, 0, sizeof g.stats);
     g.stats.peak = g.temp;
     g.rx = g.tx = 0;
@@ -193,7 +198,7 @@ void purge(bool rotate)
 {
     can_purge();
     for (unsigned i = 0; i < g.count; i++)
-        lost(g.up[(g.first + i) % UP].kind == CAN_FRAME ? 1 : g.up[(g.first + i) % UP].n, PURGED);
+        lost(g.up[(g.first + i) % UP].kind == BYTES ? g.up[(g.first + i) % UP].n : 1, PURGED);
     for (unsigned i = 0; i < g.local_uart.used; i++) {
         Block *d = &g.up[(g.local_uart.out + i) % UP];
         lost(d->n - d->off, PURGED);

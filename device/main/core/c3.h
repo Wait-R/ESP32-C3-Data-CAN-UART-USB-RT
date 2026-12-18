@@ -172,6 +172,10 @@ typedef enum {
     C3_CAN_ARB_LOST, C3_CAN_START_ERROR, C3_CAN_TX_ERROR, C3_CAN_OTHER
 } C3CanFault;
 void c3_can_fault(C3CanFault kind, unsigned count, uint32_t now);
+/** 主任务交付单个在途帧的最终状态。0 表示停机取消，无法确认。 */
+void c3_can_complete(int outcome, uint32_t now);
+void c3_can_rx_lost(unsigned count, uint32_t now);
+void c3_can_recovered(void);
 /**
  * @brief 通知 USB 主机断开；若当前正通过 USB 进行配置则退出配置会话。
  * @param now 当前毫秒时间戳。

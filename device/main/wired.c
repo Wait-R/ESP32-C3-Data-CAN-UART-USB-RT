@@ -37,7 +37,8 @@ static QueueHandle_t uart_events, bus_frames;
 static bool uart_payload, usb_payload;
 static C3Config current;
 static twai_node_handle_t bus;
-static atomic_bool transmitting;
+static bool transmitting; // core task only, released after consuming the ISR outcome
+static atomic_int completion;
 static atomic_uint bus_drops;
 static atomic_uint bus_faults[C3_CAN_OTHER + 1];
 static uint32_t last_start, last_status;
@@ -59,8 +60,13 @@ static void report_bus(uint32_t now)
 {
     unsigned n = atomic_exchange(&bus_drops, 0);
     if (n)
-        c3_fault(n, 1, now);
+        c3_can_rx_lost(n, now);
     // 先记失败帧数，最后记控制器给出的具体原因。
+    int done = atomic_exchange(&completion, 0);
+    if (done && transmitting) {
+        c3_can_complete(done, now);
+        transmitting = false;
+    }
     for (int i = C3_CAN_OTHER; i >= 0; --i) {
         unsigned count = atomic_exchange(&bus_faults[i], 0);
         if (count)
@@ -102,17 +108,13 @@ static bool IRAM_ATTR rx_done(twai_node_handle_t node, const twai_rx_done_event_
 /**
  * @brief TWAI 发送完成中断回调。
  *
- * 发送失败单独计数；无论成功失败都清除 transmitting 标志，让
- * wired_can() 可以提交下一帧。返回 false 表示不需要任务切换。
+ * 仅发布完成状态。主任务消费后才允许提交下一帧，避免覆盖在途序号。
  */
 static bool IRAM_ATTR tx_done(twai_node_handle_t node, const twai_tx_done_event_data_t *event, void *ctx)
 {
     (void)node;
     (void)ctx;
-    if (!event->is_tx_success) {
-        atomic_fetch_add(&bus_faults[C3_CAN_TX_ERROR], 1);
-    }
-    atomic_store(&transmitting, false);
+    atomic_store(&completion, event->is_tx_success ? 1 : -1);
     return false;
 }
 
@@ -145,7 +147,10 @@ static void stop_bus(void)
         report_bus(clock_ms());
         bus = NULL;
         recessive();
-        atomic_store(&transmitting, false);
+        if (transmitting) {
+            c3_can_complete(0, clock_ms());
+            transmitting = false;
+        }
     }
     xQueueReset(bus_frames);
 }
@@ -237,7 +242,7 @@ bool wired_can(const C3Can *f)
     // The driver borrows both pointers until the TX completion interrupt.
     static twai_frame_t tx;
     static uint8_t payload[8];
-    if (!bus || current.listen || f->dlc > 8 || c3_paused() || atomic_load(&transmitting)) {
+    if (!bus || current.listen || f->dlc > 8 || c3_paused() || transmitting) {
         return false;
     }
     memcpy(payload, f->data, f->dlc);
@@ -245,9 +250,9 @@ bool wired_can(const C3Can *f)
         .header = {.id = f->id, .ide = f->ext, .rtr = f->rtr, .dlc = f->dlc},
         .buffer = payload, .buffer_len = f->rtr ? 0 : f->dlc,
     };
-    atomic_store(&transmitting, true);
+    transmitting = true;
     if (twai_node_transmit(bus, &tx, 0) != ESP_OK) {
-        atomic_store(&transmitting, false);
+        transmitting = false;
         return false;
     }
     return true;
@@ -282,6 +287,8 @@ static void poll_bus(uint32_t now)
         twai_node_status_t status;
         if (twai_node_get_info(bus, &status, NULL) == ESP_OK) {
             if (status.state != TWAI_ERROR_BUS_OFF) {
+                if (recovering)
+                    c3_can_recovered();
                 recovering = false;
             } else if (!recovering && twai_node_recover(bus) == ESP_OK) {
                 recovering = true;

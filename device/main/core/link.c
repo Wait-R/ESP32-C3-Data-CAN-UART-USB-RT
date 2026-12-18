@@ -208,7 +208,9 @@ void c3_receive(const uint8_t mac[6], const uint8_t *p, size_t n, int rssi, uint
         dequeue(false);
     if (k == DATA && n > 1) {
         if (!g.got_seq || (int32_t)(seq - g.last_seq) > 0) {
-            if (!deliver(b[0], b + 1, n - 1, 0))
+            bool ok = b[0] >= CAN_RESULT ? can_remote(b[0], b + 1, n - 1)
+                                         : deliver(b[0], b + 1, n - 1, 0);
+            if (!ok)
                 return;
             g.got_seq = true;
             g.last_seq = seq;

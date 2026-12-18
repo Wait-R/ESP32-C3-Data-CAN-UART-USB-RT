@@ -357,5 +357,28 @@ int main(void)
     tick_hw(1);
     assert(!A.n && !g.cq.rx.used);
     puts("PASS 32-frame bursts, independent CAN/USB stalls, partial writes, overflow and realtime expiry");
+    clear_stats();
+    for (unsigned i = 0; i < 2; ++i) {
+        A.n = 0;
+        usb_in(0x123);
+        wr16(usb_buf + 10, 44 + i);
+        wr32(usb_buf + 28, checksum(usb_buf + 8, 20));
+        tick_hw(10);
+        assert(pending && !A.n);
+        if (i)
+            cbs.on_error(wired_bus, &(twai_error_event_data_t){.err_flags = {.ack_err = true}}, NULL);
+        complete_tx(!i);
+        tick_hw(1);
+        assert(A.n == 19 && A.data[9] == CAN_RESULT && rd16(A.data + 10) == 44 + i);
+        assert(A.data[14] == (i ? TX_FAILED : TX_OK) && rd32(A.data + 15) == checksum(A.data + 8, 7));
+    }
+    A.n = 0;
+    usb_n = frame(usb_buf, CAN_STATS, 90, NULL, 0);
+    tick_hw(1);
+    assert(A.n == 18 + CAN_COUNTERS * 4 && A.data[9] == CAN_STATS && rd16(A.data + 10) == 90);
+    assert(rd32(A.data + 14 + CAN_SUBMITTED * 4) == 2 && rd32(A.data + 14 + CAN_OK * 4) == 1);
+    assert(rd32(A.data + 14 + CAN_ACK_ERR * 4) == 1 && rd32(A.data + 14 + CAN_FAILED * 4) == 1);
+    assert(g.tx == 28 && g.rx == 28);
+    puts("PASS M06 no early receipt, successful/failed ISR results, counters, no telemetry in payload totals");
     return 0;
 }

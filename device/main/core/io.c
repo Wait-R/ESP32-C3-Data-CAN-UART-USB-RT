@@ -91,7 +91,7 @@ static unsigned endpoint(void)
  * 小端报文 ID；byte6.. 为数据（远程帧没有数据）。总长度必须精确等于
  * 6（远程帧）或 6+DLC（数据帧），ID 必须落在 11 位或 29 位范围内。
  */
-static bool valid_can(const uint8_t *b, unsigned n)
+bool valid_can(const uint8_t *b, unsigned n)
 {
     return n >= 6 && b[0] <= 3 && b[1] <= 8 && n == 6u + ((b[0] & 2) ? 0 : b[1]) &&
            rd32(b + 2) <= ((b[0] & 1) ? 0x1fffffffu : 0x7ffu);
@@ -106,8 +106,12 @@ void dequeue(bool drop)
 {
     if (!g.count)
         return;
-    if (drop)
-        lost(g.up[g.first].kind == CAN_FRAME ? 1 : g.up[g.first].n, OVERFLOW);
+    if (drop) {
+        Block *d = &g.up[g.first];
+        if (d->kind == CAN_FRAME || d->kind == CAN_TRACK)
+            ++g.can_counts[cfg_now.mode == 4 && cfg_now.usb_end ? CAN_TX_LOST : CAN_RX_LOST];
+        lost(d->kind == BYTES ? d->n : 1, OVERFLOW);
+    }
     g.first = (g.first + 1) % UP;
     g.count--;
 }
@@ -155,7 +159,7 @@ bool deliver(uint8_t k, const uint8_t *b, unsigned n, unsigned src)
     if (cfg_now.mode == 7)
         port = src;
     if (k == CAN_FRAME)
-        return can_enqueue(port, b, n);
+        return can_enqueue(port, b, n, 0);
     if (!port) {
         lost(n, IO_ERROR);
         return true;
@@ -241,9 +245,14 @@ static void ingest(unsigned src, unsigned k, const uint8_t *b, unsigned n)
         return;
     g.rx += n;
     activity(n);
+    enqueue_air(src, k, b, n);
+}
+
+void enqueue_air(unsigned src, unsigned k, const uint8_t *b, unsigned n)
+{
     while (n) {
         Block *tail = g.count ? &g.up[(g.first + g.count - 1) % UP] : NULL;
-        if (!tail || tail->started || tail->n == PAYLOAD || k == CAN_FRAME || framed(src) ||
+        if (!tail || tail->started || tail->n == PAYLOAD || k != BYTES || framed(src) ||
             (!cfg_now.reliable && age(tail->stamp) > 100)) {
             if (g.count == UP)
                 dequeue(true);
@@ -275,6 +284,7 @@ void c3_can(const C3Can *f, uint32_t now)
     g.now = now;
     if (f->dlc > 8 || c3_paused())
         return;
+    ++g.can_counts[CAN_RECEIVED];
     uint8_t body[14] = {f->ext | (f->rtr << 1), f->dlc};
     wr32(body + 2, f->id);
     if (!f->rtr)
@@ -334,7 +344,9 @@ static void parse(unsigned port, Parser *p)
         if (n < 14)
             return;
         unsigned len = rd16(b + 12);
-        if (port == C3_USB && can_mode() && b[9] == CAN_FRAME && (len < 6 || len > 14)) {
+        if (port == C3_USB && can_mode() &&
+            ((b[9] == CAN_FRAME && (len < 6 || len > 14)) || (b[9] == CAN_STATS && len))) {
+            ++g.can_counts[CAN_INVALID];
             c3_fault(0, 1, g.now);
             goto miss;
         }
@@ -343,8 +355,10 @@ static void parse(unsigned port, Parser *p)
         if (n < len + 18)
             return;
         if (checksum(b + 8, len + 6) != rd32(b + 14 + len)) {
-            if (port == C3_USB && can_mode() && b[9] == CAN_FRAME)
+            if (port == C3_USB && can_mode() && b[9] == CAN_FRAME) {
+                ++g.can_counts[CAN_INVALID];
                 c3_fault(0, 1, g.now);
+            }
             goto miss;
         }
         uint8_t k = b[9];
@@ -353,7 +367,9 @@ static void parse(unsigned port, Parser *p)
         if (k == ENTER && !g.host && !framed(port) && !enter_gate_matches(b + 14, len))
             goto miss;
         unsigned consumed = (len + 18) * factor;
-        if ((k == BYTES || k == CAN_FRAME) && framed(port) && len <= PAYLOAD)
+        if (port == C3_USB && can_mode() && (k == CAN_FRAME || k == CAN_STATS))
+            can_usb(k, rd16(b + 10), b + 14, len);
+        else if ((k == BYTES || k == CAN_FRAME) && framed(port) && len <= PAYLOAD)
             ingest(port, k, b + 14, len);
         else if (k == ENTER || g.host)
             command(port, k, rd16(b + 10), b + 14, len);
