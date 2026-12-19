@@ -20,9 +20,10 @@ export function ensure(value:number,min:number,max:number,field:string) {
   if (!Number.isInteger(value) || value<min || value>max) throw Error(field+' 应为 '+min+' 到 '+max+' 的整数')
 }
 export function canWrite(s:Session) {
-  return s.state==='open' && s.mode==='data'
+  return s.state==='open' && s.mode==='data' && !s.requiresConfig
 }
 export function canBlock(s:Session) {
+  if (s.requiresConfig) return '请重新读取设备配置，确认 CAN 路径后退出配置'
   if (!canWrite(s)) return '需要打开串口并退出配置或测试'
   const c=s.config
   if (!c) return '请先进入配置，确认 USB 转 CAN 路径并退出配置'
@@ -32,6 +33,7 @@ export function canBlock(s:Session) {
   return '请在 USB 端使用 M04 或 M06 路径'
 }
 export function serialBlock(s:Session) {
+  if (s.requiresConfig) return '请重新读取设备配置，确认串口路径后退出配置'
   if (!canWrite(s)) return '需要打开串口并退出配置或测试'
   const c=s.config
   return c?.mode===6 || (c?.mode===4 && c.usbEnd) ? '当前为 CAN 路径，请使用 CAN 助手' : ''
@@ -93,7 +95,7 @@ function make(s:Session) {
     reply:{enabled:false, match:'', answer:'', delay:500, seen:0, tail:new Uint8Array() as Uint8Array, trigger:new Uint8Array() as Uint8Array, data:new Uint8Array() as Uint8Array},
     frames:[newFrame()], stress:{target:s.path,can:false,id:'321',period:10,length:256,start:0,end:0,
       stats:null as Integrity|null, receiving:false, disconnects:0, reconnection:0, lastRx:0},
-    fileStatus:'', tool:'手动发送', testTab:'无线链路', traceDir:'rx' as Dir,
+    fileStatus:'', fileLimit:0, tool:'手动发送', testTab:'无线链路', traceDir:'rx' as Dir,
   })
 }
 export type Workspace=ReturnType<typeof make>
@@ -228,6 +230,7 @@ export function observe() {
     }
     for (const s of sessions) {
       const w=work(s)
+      if (!s.status) w.updated=0
       if (s.mode==='data') w.draft=null
       if (!canWrite(s)) {
         halt(w)

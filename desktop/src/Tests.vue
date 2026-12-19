@@ -3,6 +3,7 @@ import { ref,computed } from 'vue'
 import { Activity, Play, Square, Radio, Cable, Download } from 'lucide-vue-next'
 import { sessions, startTest, stopTest, type Test } from './engine'
 import { stress, run, halt, save, canWrite, rate, type Workspace } from './work'
+import RadioState from './RadioState.vue'
 const p=defineProps<{w:Workspace}>()
 const w=p.w, s=w.s,t=w.stress
 defineEmits<{enter:[]}>()
@@ -56,13 +57,18 @@ function report(){
       </div>
       <template v-if="radio">
         <p>测试数据仅在两台收发器内部传输。进入配置并连接对端后启动，停止后返回配置模式。</p>
+        <template v-if="s.mode!=='data'">
+          <div v-if="s.testNeedsApply" class="notice">请退出配置，待两端参数生效后重新进入测速。</div>
+          <div v-if="s.config" class="row wrap"><b>本端</b><RadioState :config="s.config" :status="s.status"/></div>
+          <div v-if="s.peer" class="row wrap"><b>对端</b><RadioState :config="s.peer" :status="s.remote"/></div>
+        </template>
         <div class="row wrap">
           <select class="flex" aria-label="测试类型" v-model="mode" :disabled="s.mode==='test'||loading">
             <option value="range">无线距离与链路质量</option><option value="speed">无线有效吞吐量</option>
           </select>
           <button v-if="s.mode==='data'" class="primary" :disabled="s.state!=='open'" @click="$emit('enter')">进入配置</button>
           <button v-else-if="s.mode==='test'" class="danger" :disabled="loading" @click="start"><Square/>停止测试</button>
-          <button v-else class="primary" :disabled="!s.remote||loading" @click="start"><Play/>{{s.remote?'开始无线测试':'等待对端连接'}}</button>
+          <button v-else class="primary" :disabled="!s.remote||loading||s.testNeedsApply||s.requiresConfig||s.status?.radio?.pending||s.remote?.radio?.pending" @click="start"><Play/>{{s.remote?'开始无线测试':'等待对端连接'}}</button>
         </div>
       </template>
       <template v-else>

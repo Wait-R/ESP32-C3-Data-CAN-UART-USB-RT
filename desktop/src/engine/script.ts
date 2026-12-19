@@ -38,6 +38,8 @@ export async function install() {
         rx: s.rx,
         tx: s.tx,
         test: s.test,
+        requiresConfig: s.requiresConfig,
+        testNeedsApply: s.testNeedsApply,
       }
     }
     const enter = async (p = '') => {

@@ -5,10 +5,11 @@ import {computed} from 'vue'
 import {Activity,ArrowDownLeft,ArrowUpRight,RadioTower,History,SlidersHorizontal,Cable,Network,FlaskConical} from 'lucide-vue-next'
 import Topology from './Topology.vue'
 import Chart from './Chart.vue'
+import RadioState from './RadioState.vue'
 const p=defineProps<{w:Workspace}>()
 const s=computed(()=>p.w.s)
 const emit=defineEmits<{go:[string]}>()
-const sides=computed(()=>[{name:'本端',status:s.value.status},{name:'对端',status:s.value.remote}])
+const sides=computed(()=>[{name:'本端',status:s.value.status,config:s.value.config},{name:'对端',status:s.value.remote,config:s.value.peer}])
 </script>
 <template>
   <section class="overview">
@@ -46,6 +47,7 @@ const sides=computed(()=>[{name:'本端',status:s.value.status},{name:'对端',s
               <dt>固件 / 运行时长</dt><dd>v{{side.status.fw}} · {{duration(side.status.uptime)}}</dd>
               <dt>断线 / 重传 / 丢弃</dt><dd>{{side.status.disconnects}} / {{side.status.retries}} / {{side.status.drops}}</dd>
             </dl>
+            <RadioState :config="side.config" :status="side.status"/>
           </div>
           <p class="note" v-if="s.mode==='data'"><History/>快照已停止刷新，当前设备状态可能已变化。</p>
         </template>

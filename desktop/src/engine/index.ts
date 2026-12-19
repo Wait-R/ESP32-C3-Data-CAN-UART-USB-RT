@@ -12,12 +12,14 @@ import {
   pack,
   packCan,
   unpackCan,
+  hasRadioStatus,
+  radioStatus,
   snapshot,
   testStats,
   uart7,
   Uart7Decoder,
 } from './codec'
-import type { Port, Session, SerialOptions, Config, CanFrame, Test } from './types'
+import type { Port, Session, SerialOptions, Config, CanFrame, Test, Status } from './types'
 import { simulate, releaseSim, simDestination } from './sim'
 import { CanTracker, hasReceipts, newCanState } from './can'
 export * from './types'
@@ -51,14 +53,19 @@ class Channel {
   tail: Promise<unknown> = Promise.resolve()
   last = 0
   confirmed = 0
-  resumingCan = false
+  resuming = false
+  generation = 0
   port?: Port
   busy = 0
   closed = false
   seven = false
   serial<T>(fn: () => Promise<T>) {
     ++this.busy
-    const p = this.tail.then(fn, fn).finally(() => {
+    const generation = this.generation
+    const p = this.tail.then(() => {
+      if (this.closed || this.generation !== generation) throw Error('原串口会话已失效')
+      return fn()
+    }).finally(() => {
       --this.busy
     })
     this.tail = p.then(
@@ -83,9 +90,13 @@ const packet = (s: Session) =>
 
 function receive(s: Session, data: Uint8Array) {
   const ch = channel(s)
-  if (s.mode === 'data' && !ch.pending && !packet(s)) return emit(s, 'rx', data)
-  if (ch.seven) data = ch.line.feed(data)
-  ch.decoder.feed(data, (k, id, b) => {
+  if (s.state === 'lost') return
+  if ((ch.resuming || (s.mode === 'data' && !ch.pending)) && !packet(s)) return emit(s, 'rx', data)
+  const raw = data
+  // Save exact wire offsets across a fragmented seven-bit management frame.
+  const ends: number[] | undefined = ch.seven && ch.pending?.k === op.leave ? [] : undefined
+  if (ch.seven) data = ch.line.feed(data, ends)
+  const used = ch.decoder.feed(data, (k, id, b) => {
     const p = ch.pending
     if (s.can.ready && (k === op.canResult || k === op.canStats)) {
       if (k === op.canResult) ch.can.receipt(s.can, id, b)
@@ -95,9 +106,9 @@ function receive(s: Session, data: Uint8Array) {
     if (p && k === (p.k | 128) && p.id === id) {
       if (b[0] === 0) {
         ch.confirmed = Date.now()
-        // The same USB read can contain the LEAVE response and the first CAN frame.
-        if (p.k === op.leave) ch.resumingCan = !!s.status?.viaUSB && canMode(s.config)
+        if (p.k === op.leave) ch.resuming = true
         p.done(b.slice(1))
+        if (p.k === op.leave && !packet(s)) return 'raw'
       } else
         p.fail(
           Error(
@@ -106,16 +117,16 @@ function receive(s: Session, data: Uint8Array) {
               '请求参数无效',
               '配置密码错误',
               '请重新进入配置',
-              '对端未确认，本端未修改',
+              '对端未确认，请重新读取两端状态',
               '写入存储失败',
               '设备忙，请稍后再试',
-              '对端已保存，本端保存失败',
-              '对端保存失败，本端未修改',
-              '两端配置不匹配',
+              '本端保存失败，请重新读取两端状态',
+              '对端保存失败，请重新读取两端状态',
+              '两端配置不匹配，请核对路径、加密和固件版本',
             ][b[0]] || '设备拒绝命令',
           ),
         )
-    } else if ((s.mode === 'data' && !p) || (ch.resumingCan && k === op.can && id === 0)) {
+    } else if ((s.mode === 'data' && !p) || (ch.resuming && id === 0)) {
       try {
         if (k === op.bytes) emit(s, 'rx', b)
         if (k === op.can) emit(s, 'rx', b, unpackCan(b))
@@ -124,6 +135,10 @@ function receive(s: Session, data: Uint8Array) {
       }
     }
   })
+  if (ch.resuming && !packet(s)) {
+    const offset = ends ? ends[used - 1] : used
+    if (offset < raw.length) emit(s, 'rx', raw.slice(offset))
+  }
 }
 const write = (s: Session, b: Uint8Array) =>
   invoke<void>('serial_write', { path: s.path, data: Array.from(b) })
@@ -137,10 +152,10 @@ async function request(
   if (s.state !== 'open') throw Error('设备未连接')
   if (k !== op.enter && s.mode === 'data') throw Error('请先进入配置模式')
   if (!s.sim && k !== op.enter && Date.now() - ch.confirmed > 55000) {
-    s.mode = 'data'
+    invalidate(s)
     throw Error('配置会话已失去应答，已取消自动查询。请重新进入配置')
   }
-  if (s.mode === 'test' && ![op.stop, op.test, op.leave].includes(k)) throw Error('请先停止无线测试')
+  if (s.mode === 'test' && ![op.stop, op.test, op.leave, op.radioStatus].includes(k)) throw Error('请先停止无线测试')
   ch.last = Date.now()
   if (s.sim) {
     simulate(s, k, data, password)
@@ -150,8 +165,9 @@ async function request(
   let frame = encode(k, id, data)
   if (ch.seven) frame = uart7(frame)
   let timer: ReturnType<typeof setTimeout> | undefined
+  const generation = ch.generation
   try {
-    return await new Promise<Uint8Array>((done, fail) => {
+    const reply = await new Promise<Uint8Array>((done, fail) => {
       timer = setTimeout(
         () =>
           fail(
@@ -166,20 +182,47 @@ async function request(
       ch.pending = { k, id, done, fail }
       void write(s, frame).catch(fail)
     })
+    if (ch.generation !== generation) throw Error('原串口会话已失效')
+    return reply
   } finally {
     clearTimeout(timer)
     ch.pending = undefined
   }
 }
+async function readRadio(s: Session, local: Status, remote: Status | null) {
+  if (!hasRadioStatus(local.fw)) return
+  const ch = channel(s)
+  const generation = ch.generation
+  try {
+    const [a, b] = radioStatus(await request(s, op.radioStatus))
+    for (const [name, prev, now] of [['本端', s.status?.radio, a], ['对端', s.remote?.radio, b]] as const) {
+      if (!now) continue
+      if (prev?.retrying && !now.retrying && now.powered) log(s, name + '无线故障已恢复')
+      if (prev?.wiredFault && !now.wiredFault) log(s, name + '有线接口故障已恢复')
+    }
+    local.radio = a
+    if (remote) remote.radio = b
+  } catch (e) {
+    if (s.state !== 'open' || generation !== ch.generation) throw e
+    delete local.radio
+    if (remote) delete remote.radio
+    log(s, '无线档位暂不可用 · ' + String(e))
+  }
+}
 async function read(s: Session) {
+  const ch = channel(s)
+  const generation = ch.generation
   const b = await request(s, op.read)
   if (!s.sim) {
     const local = snapshot(b)
     const peer = b.length >= 280 ? snapshot(b.slice(140)) : null
+    await readRadio(s, local.status, peer?.status || null)
+    if (ch.generation !== generation) throw Error('原串口会话已失效')
     s.config = local.config
     s.status = local.status
     s.peer = peer?.config || null
     s.remote = peer?.status || null
+    s.requiresConfig = false
   }
 }
 export function enter(s: Session, password = '') {
@@ -202,17 +245,21 @@ export function query(s: Session) {
 export function leave(s: Session) {
   return channel(s).serial(async () => {
     if (s.mode === 'data') return
+    const generation = channel(s).generation
     await request(s, op.leave)
     await new Promise((r) => setTimeout(r, 160))
-    channel(s).resumingCan = false
+    if (channel(s).generation !== generation) throw Error('退出期间设备已断开')
+    channel(s).resuming = false
+    s.testNeedsApply = false
     s.mode = 'data'
-    if (s.state === 'open' && canMode(s.config)) {
+    if (s.state === 'open' && !s.requiresConfig && canMode(s.config)) {
       s.can = newCanState()
       s.can.ready = hasReceipts(s)
     }
     log(s, '退出配置')
     if (
       !s.sim &&
+      !s.requiresConfig &&
       !s.status?.viaUSB &&
       s.config &&
       (['baud', 'stop', 'parity', 'bits'] as const).some((k) => s.options[k] !== s.config![k])
@@ -228,6 +275,7 @@ export function leave(s: Session) {
         localStorage.setItem('c3.serial.' + s.path, JSON.stringify(s.options))
         log(s, 'UART1 已按新参数重新打开')
       } catch (e) {
+        invalidate(s)
         s.state = 'lost'
         throw Error('设备配置已保存，按新参数重开串口失败 ' + String(e))
       }
@@ -243,7 +291,16 @@ export function apply(s: Session, local: Config, peer?: Config) {
         local.enc !== peer.enc)
     )
       throw Error('请检查两端路径、USB 方向和加密开关是否匹配')
-    await request(s, op.apply, peer ? concat(pack(local), pack(peer)) : pack(local))
+    const changed = (c: Config, prev: Config | null) =>
+      !prev || c.radio !== prev.radio || c.mode !== prev.mode || c.enc !== prev.enc
+    const needsApply = changed(local, s.config) || !!(peer && changed(peer, s.peer))
+    const data = peer ? concat(pack(local), pack(peer)) : pack(local)
+    // An APPLY timeout can leave either side changed. Do not resume an old route
+    // until an explicit snapshot has succeeded in this configuration session.
+    if (s.state !== 'open' || s.mode !== 'config') throw Error('请先进入配置模式')
+    if (needsApply) s.testNeedsApply = true
+    if (!s.sim) s.requiresConfig = true
+    await request(s, op.apply, data)
     log(s, peer ? '本端、对端均已保存' : '本端已保存，未修改对端')
     try {
       await read(s)
@@ -280,10 +337,16 @@ export const ledTest = (s: Session, r: number, g: number, b: number) =>
   })
 async function testRead(s: Session) {
   const data = await request(s, op.test)
-  if (!s.sim) s.test = testStats(data)
+  if (!s.sim) {
+    if (s.status) await readRadio(s, s.status, s.remote)
+    s.test = { ...testStats(data), localRadio: s.status?.radio, remoteRadio: s.remote?.radio }
+  }
 }
 export function startTest(s: Session, kind: Test['kind']) {
   return channel(s).serial(async () => {
+    if (s.testNeedsApply) throw Error('请先退出配置使参数生效，待两端恢复后重新进入测速')
+    if (s.requiresConfig || s.status?.radio?.pending || s.remote?.radio?.pending)
+      throw Error('配置变更待确认，请重新读取两端状态')
     await request(s, op.start, Uint8Array.of(kind === 'range' ? 1 : 2))
     s.mode = 'test'
     s.test = {
@@ -328,6 +391,7 @@ export function queryCan(s: Session) {
 function transfer(s: Session, bytes: Uint8Array, f?: CanFrame) {
   return channel(s).serial(async () => {
     if (s.mode !== 'data' || s.state !== 'open') throw Error('当前无法发送业务数据')
+    if (s.requiresConfig) throw Error('请进出配置重新确认路径')
     if (!f && canMode(s.config)) throw Error('请使用 CAN 助手')
     if (
       f &&
@@ -336,7 +400,14 @@ function transfer(s: Session, bytes: Uint8Array, f?: CanFrame) {
         (s.config?.mode === 6 ? s.config.listen : s.peer?.listen !== false))
     )
       throw Error('请从已配置的 USB 转 CAN 端口发送，并检查只监听开关')
-    const tracker = channel(s).can
+    const ch = channel(s)
+    const generation = ch.generation
+    const tracker = ch.can
+    const writeChunk = async (data: Uint8Array) => {
+      await write(s, data)
+      // A previous session must never submit its remaining fragments after a reconnect.
+      if (ch.closed || generation !== ch.generation) throw Error('发送期间设备已断开')
+    }
     let ticket = 0
     if (s.sim) {
       const dest = simDestination(s, sessions, bytes.length)
@@ -350,15 +421,15 @@ function transfer(s: Session, bytes: Uint8Array, f?: CanFrame) {
       if (f) {
         if (s.can.ready) ticket = tracker.track(s.can, f)
         try {
-          await write(s, encode(op.can, ticket, bytes))
+          await writeChunk(encode(op.can, ticket, bytes))
         } catch (err) {
           tracker.finish(s.can, ticket, 'unknown', '写入异常 · 未确认')
           throw err
         }
       } else if (packet(s)) {
         for (let i = 0; i < bytes.length; i += 900)
-          await write(s, encode(op.bytes, 0, bytes.slice(i, i + 900)))
-      } else await write(s, bytes)
+          await writeChunk(encode(op.bytes, 0, bytes.slice(i, i + 900)))
+      } else await writeChunk(bytes)
       emit(s, 'tx', bytes, f)
     }
     if (f) s.can.written++
@@ -366,18 +437,37 @@ function transfer(s: Session, bytes: Uint8Array, f?: CanFrame) {
   })
 }
 export const send = async (s: Session, data: Uint8Array) => { await transfer(s, data) }
-export const sendCan = (s: Session, f: CanFrame) => transfer(s, packCan(f), f)
+export const sendCan = (s: Session, f: CanFrame) => {
+  const bytes = packCan(f)
+  return transfer(s, bytes, unpackCan(bytes))
+}
+
+function invalidate(s: Session) {
+  const ch = channel(s)
+  ch.generation++
+  ch.can.stop(s.can)
+  ch.resuming = false
+  ch.confirmed = 0
+  s.requiresConfig ||= !!s.status || s.mode !== 'data' || ch.pending?.k === op.enter
+  s.config = s.peer = null
+  s.status = s.remote = null
+  s.test = null
+  s.testNeedsApply = false
+  s.mode = 'data'
+}
 
 async function attach(s: Session) {
   const ch = channel(s)
+  const generation = ch.generation
   if (!s.sim) await invoke('serial_open', { path: s.path, ...s.options })
-  if (ch.closed) {
+  if (ch.closed || generation !== ch.generation) {
     if (!s.sim) await invoke('serial_close', { path: s.path })
+    if (!ch.closed) throw Error('端口打开期间设备已断开')
     return
   }
   ch.decoder = new Decoder()
   ch.line = new Uart7Decoder()
-  ch.resumingCan = false
+  ch.resuming = false
   s.state = 'open'
   log(s, '端口已打开')
 }
@@ -392,6 +482,8 @@ export async function open(path: string, options: Partial<SerialOptions> = {}): 
     state: 'connecting',
     mode: 'data',
     sim,
+    requiresConfig: false,
+    testNeedsApply: false,
     options: opts,
     config: null,
     peer: null,
@@ -468,8 +560,7 @@ export async function init() {
       const s = sessions.find((s) => s.path === p.path)
       if (s) {
         channel(s).pending?.fail(Error(p.error))
-        channel(s).can.stop(s.can)
-        s.mode = 'data'
+        invalidate(s)
         s.state = 'lost'
         log(s, p.error)
       }

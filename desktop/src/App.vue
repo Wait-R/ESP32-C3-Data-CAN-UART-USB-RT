@@ -100,7 +100,7 @@ onBeforeUnmount(()=>{
     <div class="theme">
       <button v-for="t in themes" :key="t.id" :title="t.label" :aria-label="t.label" :class="{active:t.id===theme}" @click="theme=t.id"><component :is="t.icon"/></button>
     </div>
-    <small class="version">C3Link <span class="mono">v2.0.3</span></small>
+    <small class="version">C3Link <span class="mono">v2.0.4</span></small>
   </aside>
   <main>
     <header>
@@ -109,7 +109,7 @@ onBeforeUnmount(()=>{
       <div class="spacer"></div>
       <template v-if="s&&w">
         <button v-if="w.jobs.size||w.reply.enabled" class="danger" @click="halt(w)"><Square/>停止任务 {{w.jobs.size+Number(w.reply.enabled)}}</button>
-        <span class="badge" :class="s.state!=='open'?'bad':s.mode!=='data'?'warning':'good'"><i/>{{s.state==='lost'?'等待重连':s.state!=='open'?'连接中':s.mode==='data'?'业务模式':s.mode==='test'?'无线测试':'配置中 · 业务暂停'}}</span>
+        <span class="badge" :class="s.state!=='open'?'bad':s.mode!=='data'||s.requiresConfig?'warning':'good'"><i/>{{s.state==='lost'?'等待重连':s.state!=='open'?'连接中':s.mode==='data'?s.requiresConfig?'仅读取':'业务模式':s.mode==='test'?'无线测试':'配置中 · 业务暂停'}}</span>
         <button v-if="s.state==='open'&&s.mode==='data'" :disabled="busy" @click="ask('enter',s)"><SlidersHorizontal/>进入配置</button>
         <button v-else-if="s.state==='open'&&s.mode==='config'" class="primary" :disabled="busy" @click="exit(s)">退出配置</button>
         <button v-else-if="s.mode==='test'" @click="go('test')">查看测试</button>
@@ -146,6 +146,7 @@ onBeforeUnmount(()=>{
       <template v-if="s&&w&&page!=='api'">
         <div v-if="s.sim" class="sim-note"><Cpu/>模拟器 · 仅用于功能验证，链路指标为模拟值</div>
         <div v-if="s.state==='lost'" class="notice"><WifiOff/>端口连接已中断，自动任务已停止。如未识别到原设备，请关闭后重新打开。</div>
+        <div v-if="s.state==='open'&&s.requiresConfig&&s.mode==='data'" class="notice">当前路径需要重新确认。端口仅接收，请进入配置核对路径，退出后再发送。</div>
         <div v-if="s.mode==='test'&&page!=='test'" class="notice">设备正在执行无线测试。<button @click="go('test')">返回测试</button></div>
         <div :key="s.path">
           <Home v-if="page==='home'" :w="w" @go="go"/>

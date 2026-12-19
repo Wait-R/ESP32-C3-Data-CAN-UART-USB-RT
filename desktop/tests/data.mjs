@@ -1,9 +1,59 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {CanTracker, newCanState, hasReceipts} from '../src/engine/can.ts'
-import {Decoder, concat, encode, op, packCan, snapshot} from '../src/engine/codec.ts'
+import {Decoder, concat, encode, hasRadioStatus, op, packCan, radioStatus, snapshot, uart7, Uart7Decoder} from '../src/engine/codec.ts'
+import {fileLimits, filePlan} from '../src/engine/file.ts'
 import {Capture, Samples, Integrity, checksum, compose, encoder, hex, unhex, parseFrame, saveTrace, loadTrace, checkParser} from '../src/data.ts'
 
+test('LEAVE identifies the raw tail exactly across every split, including seven-bit tags',()=>{
+  const reply=encode(op.leave|128,12,Uint8Array.of(0))
+  const raw=Uint8Array.of(0x40,0x50,0,0x7f,0x4c,0x53,0x5f)
+  for(const seven of [false,true]){
+    const wire=seven?uart7(reply):reply
+    for(let split=0;split<wire.length;split++){
+      const d=new Decoder(),line=new Uart7Decoder(),ends=[]
+      const left=wire.slice(0,split)
+      d.feed(seven?line.feed(left):left,()=>assert.fail('partial reply'))
+      const right=concat(wire.slice(split),raw)
+      const used=d.feed(seven?line.feed(right,ends):right,(k,id,b)=>{
+        assert.deepEqual([k,id,...b],[132,12,0])
+        return 'raw'
+      })
+      assert.deepEqual(right.slice(seven?ends[used-1]:used),raw)
+      assert.equal(d.pending.length,0)
+    }
+  }
+})
+test('actual radio, fallback, retry and pending flags are per device, legacy firmware stays passive',()=>{
+  assert.equal(hasRadioStatus('2.0.5'),false)
+  assert.equal(hasRadioStatus('2.0.6'),true)
+  const [a,b]=radioStatus(Uint8Array.of(2,3,9,3,0,1,23,0))
+  assert.deepEqual(a,{active:'balanced',target:'long',saved:'long',powered:true,retrying:false,wiredFault:false,fallback:true,pending:false})
+  assert.deepEqual(b,{active:null,target:'fast',saved:'auto',powered:true,retrying:true,wiredFault:true,fallback:false,pending:true})
+  assert.equal(radioStatus(Uint8Array.of(0,0,0,2))[0].powered,false)
+  for(const bad of [[],[1,1,0],[1,1,0,0,0],[1,4,0,0],[4,0,1,1],[1,1,0,5]])
+    assert.throws(()=>radioStatus(Uint8Array.from(bad)))
+})
+test('file pacing respects the active UART, parity and stop bits, remote limits and slow custom caps',()=>{
+  const options={baud:115200,bits:8,parity:'none',stop:1}
+  const m5={options,status:{viaUSB:true},config:{...options,mode:5,baud:921600}}
+  assert.equal(fileLimits({options}).automatic,10000)
+  assert.deepEqual(filePlan(fileLimits(m5),0),{limit:80000,chunk:2000})
+  const peer={baud:9600,bits:7,parity:'even',stop:2}
+  const m3={...m5,config:{...options,mode:3,usbEnd:true},peer}
+  assert.equal(fileLimits(m3).max,Math.floor(9600/11))
+  assert.equal(fileLimits({...m3,config:{...options,mode:1}}).max,Math.floor(9600/11))
+  assert.deepEqual(filePlan(fileLimits(m3),20),{limit:20,chunk:1})
+  assert.throws(()=>filePlan(fileLimits({...m3,peer:null}),0))
+  for(const invalid of [-1,0.1,NaN,873,Infinity]) assert.throws(()=>filePlan(fileLimits(m3),invalid))
+  assert.deepEqual(filePlan(fileLimits({...m5,config:{mode:7}}),0),{limit:0,chunk:4096})
+})
+test('CAN rejects malformed script fields, length mismatches, sparse arrays and payload in RTR',()=>{
+  const f={id:0x123,ext:false,rtr:false,dlc:1,data:[1]}
+  for(const invalid of [{ext:'true'},{rtr:0},{data:[1,2]},{data:[]},{data:null},{data:[256]},{rtr:true},{data:Array(1)}])
+    assert.throws(()=>packCan({...f,...invalid}),/CAN 帧参数无效/)
+  assert.equal(packCan({...f,ext:true,rtr:true,dlc:8,data:[]})[0],3)
+})
 test('CAN receipts correlate across wrap and reordering; timeouts and disconnects stay unknown',()=>{
   const t=new CanTracker(), view=newCanState()
   t.seq=65534

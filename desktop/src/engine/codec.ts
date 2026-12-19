@@ -1,4 +1,4 @@
-import type { Config, Status, Test, CanFrame } from './types.ts'
+import type { Config, Status, Test, CanFrame, RadioStatus } from './types.ts'
 
 export const op = {
   enter: 1,
@@ -15,6 +15,7 @@ export const op = {
   stop: 12,
   ping: 13,
   test: 14,
+  radioStatus: 15,
   bytes: 32,
   can: 33,
   canResult: 34,
@@ -85,14 +86,18 @@ export function uart7(frame: Uint8Array) {
 }
 export class Uart7Decoder {
   high = -1
-  feed(input: Uint8Array) {
+  feed(input: Uint8Array, ends?: number[]) {
     const out = []
-    for (const n of input) {
+    for (let i = 0; i < input.length; i++) {
+      const n = input[i]
       if (n >> 4 === 4) {
         this.high = n & 15
         continue
       }
-      if (n >> 4 === 5 && this.high >= 0) out.push(this.high * 16 + (n & 15))
+      if (n >> 4 === 5 && this.high >= 0) {
+        out.push(this.high * 16 + (n & 15))
+        ends?.push(i + 1)
+      }
       this.high = -1
     }
     return Uint8Array.from(out)
@@ -114,7 +119,9 @@ export class Decoder {
       handle(frame, body)
     }, true)
   }
-  feed(data: Uint8Array, handle: (kind: number, id: number, body: Uint8Array) => void, canOnly = false) {
+  // A LEAVE response can be followed by raw bytes in this same read. Stop exactly
+  // at the accepted response and return the consumed count within this chunk.
+  feed(data: Uint8Array, handle: (kind: number, id: number, body: Uint8Array) => unknown, canOnly = false) {
     const buf = concat(this.pending, data),
       v = view(buf)
     let i = 0
@@ -142,15 +149,44 @@ export class Decoder {
         i++
         continue
       }
-      handle(buf[i + 9], v.getUint16(i + 10, true), buf.slice(i + 14, i + 14 + n))
+      const action = handle(buf[i + 9], v.getUint16(i + 10, true), buf.slice(i + 14, i + 14 + n))
       i += 18 + n
+      if (action === 'raw') {
+        const used = i - this.pending.length
+        this.reset()
+        return used
+      }
     }
     this.pending = buf.slice(i)
+    return data.length
   }
 }
 export const rates = [20000, 50000, 100000, 125000, 250000, 500000, 800000, 1000000]
 const parity = ['none', 'odd', 'even'] as const
 const radio = ['auto', 'fast', 'balanced', 'long'] as const
+export function hasRadioStatus(fw: string) {
+  const v = /^2\.(\d+)\.(\d+)$/.exec(fw)
+  return !!v && (+v[1] > 0 || +v[2] >= 6)
+}
+export function radioStatus(a: Uint8Array): RadioStatus[] {
+  if (a.length !== 4 && a.length !== 8) throw Error('无线状态长度异常')
+  const result: RadioStatus[] = []
+  for (let i = 0; i < a.length; i += 4) {
+    const [active, target, flags, saved] = a.subarray(i, i + 4)
+    if (active > 3 || target > 3 || saved > 3) throw Error('无线档位异常')
+    result.push({
+      active: active ? radio[active] : null,
+      target: target ? radio[target] : null,
+      saved: radio[saved],
+      powered: !!(flags & 1),
+      retrying: !!(flags & 2),
+      wiredFault: !!(flags & 4),
+      fallback: !!(flags & 8),
+      pending: !!(flags & 16),
+    })
+  }
+  return result
+}
 export function pack(c: Config) {
   const name = utf.encode(c.name)
   const flags = [c.usbEnd, c.listen, c.reliable, c.enc]
@@ -316,20 +352,23 @@ export function testStats(a: Uint8Array): Test {
 }
 export function packCan(f: CanFrame) {
   if (
+    !f || typeof f.ext !== 'boolean' || typeof f.rtr !== 'boolean' ||
     !Number.isInteger(f.id) ||
     f.id < 0 ||
     f.id > (f.ext ? 0x1fffffff : 2047) ||
     !Number.isInteger(f.dlc) ||
     f.dlc < 0 ||
     f.dlc > 8 ||
-    (!f.rtr && (f.data.length < f.dlc || f.data.some((b) => !Number.isInteger(b) || b < 0 || b > 255)))
+    !Array.isArray(f.data) || f.data.length !== (f.rtr ? 0 : f.dlc)
   )
     throw Error('CAN 帧参数无效')
+  for (const b of f.data)
+    if (!Number.isInteger(b) || b < 0 || b > 255) throw Error('CAN 帧参数无效')
   const a = new Uint8Array(6 + (f.rtr ? 0 : f.dlc))
   a[0] = +f.ext + 2 * +f.rtr
   a[1] = f.dlc
   view(a).setUint32(2, f.id, true)
-  if (!f.rtr) a.set(f.data.slice(0, f.dlc), 6)
+  a.set(f.data, 6)
   return a
 }
 export function unpackCan(a: Uint8Array): CanFrame {

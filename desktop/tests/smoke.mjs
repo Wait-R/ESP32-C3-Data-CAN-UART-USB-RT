@@ -75,6 +75,24 @@ try{
   await click('按原时间回放')
   await page.waitForFunction(n=>window.C3.state().rx===n*2,startRx+4)
   await snap('trace')
+  const fileInput=page.getByLabel('选择原始文件')
+  const speed=page.getByLabel('文件限速')
+  await fileInput.setInputFiles({name:'paced.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(60,42)})
+  await speed.fill('400')
+  await click('发送文件')
+  await page.getByText(/已提交至端口 60 \/ 60 B/).waitFor()
+  const sentChunks=await page.evaluate(()=>window.C3.log().filter(r=>r.dir==='tx').slice(-6))
+  assert.deepEqual(sentChunks.map(r=>r.bytes.length),[10,10,10,10,10,10])
+  assert.ok(sentChunks.at(-1).time-sentChunks[0].time>=110)
+  await speed.fill('1')
+  await click('发送文件')
+  await page.getByText(/已提交至端口 1 \/ 60 B/).waitFor()
+  await click('停止')
+  const cancelled=(await state()).tx
+  await page.waitForTimeout(1050)
+  assert.equal((await state()).tx,cancelled)
+  await page.getByText(/已停止/).first().waitFor()
+  await snap('filePacingAndCancel')
   await nav('设备配置')
   await click('进入配置')
   await click('暂停并进入')
@@ -113,6 +131,17 @@ try{
   assert.equal(await page.locator('.snapshot').first().locator('dd.mono').textContent(),current.status.peer)
   await snap('localRadioOff')
   await page.evaluate(()=>{delete window.C3.state().status.radioRunning})
+  await page.evaluate(()=>{
+    window.C3.state().status.radio={saved:'long',target:'long',active:'balanced',powered:true,fallback:true}
+    window.C3.state().remote.radio={saved:'auto',target:'fast',active:null,powered:true,retrying:true,wiredFault:true,pending:true}
+  })
+  for (const text of ['预设 远距离','实际 均衡','已回退均衡','无线重试中','有线故障','变更待确认'])
+    await page.getByText(text,{exact:true}).first().waitFor()
+  await snap('radioFaultAndFallback')
+  await page.evaluate(()=>{
+    delete window.C3.state().status.radio
+    delete window.C3.state().remote.radio
+  })
   await nav('CAN 助手')
   await click('发送')
   await page.locator('tr.rx').waitFor()

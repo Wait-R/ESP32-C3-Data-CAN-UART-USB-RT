@@ -101,6 +101,8 @@ const confirmText=(name:string)=>arm.value===name?'再次点击确认'+name:name
       <button class="primary" :disabled="busy||s.state!=='open'" @click="submit"><Save/>{{remote?'应用并保存两端':'应用并保存本端'}}</button>
     </div>
     <div v-if="result" class="note success">{{result}}</div>
+    <div v-if="s.requiresConfig" class="notice">请先重新读取配置，核对设备上已保存的参数。</div>
+    <div v-else-if="s.testNeedsApply" class="notice">请退出配置，等待两端恢复后重新进入，再执行无线测试。</div>
     <section class="panel">
       <h2><ArrowLeftRight/>业务路径</h2>
       <div class="row wrap">

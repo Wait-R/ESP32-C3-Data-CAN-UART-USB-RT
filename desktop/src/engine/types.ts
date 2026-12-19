@@ -17,6 +17,16 @@ export type Config = SerialOptions & {
   resume: number
 }
 export type CanFrame = { id: number; ext: boolean; rtr: boolean; dlc: number; data: number[] }
+export type RadioStatus = {
+  active: Config['radio'] | null
+  target: Config['radio'] | null
+  saved: Config['radio']
+  powered: boolean
+  retrying: boolean
+  wiredFault: boolean
+  fallback: boolean
+  pending: boolean
+}
 export type Status = {
   mac: string
   peer: string
@@ -39,6 +49,7 @@ export type Status = {
   password: boolean
   viaUSB?: boolean
   radioRunning?: boolean
+  radio?: RadioStatus
 }
 export type Test = {
   kind: 'range' | 'speed'
@@ -53,6 +64,8 @@ export type Test = {
   elapsed: number
   rate: number
   reconnect: number
+  localRadio?: RadioStatus
+  remoteRadio?: RadioStatus
 }
 export type Session = {
   can: import('./can.ts').CanState
@@ -62,6 +75,8 @@ export type Session = {
   options: SerialOptions
   mode: 'data' | 'config' | 'test'
   sim: boolean
+  requiresConfig: boolean
+  testNeedsApply: boolean
   config: Config | null
   peer: Config | null
   status: Status | null

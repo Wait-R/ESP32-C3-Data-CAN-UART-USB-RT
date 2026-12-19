@@ -8,8 +8,9 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { preview } from 'vite'
 import { chromium } from 'playwright-core'
+import { encode, op } from '../src/engine/codec.ts'
 
-const adapter = fileURLToPath(new URL('../../.build/nodes.exe', import.meta.url))
+const adapter = process.env.C3_NODES || fileURLToPath(new URL('../../.build/nodes.exe', import.meta.url))
 const fixture = await build({
   bundle: true,
   write: false,
@@ -23,6 +24,7 @@ const fixture = await build({
     mockWindows('main')
     window.opens=[]
     window.writes=0
+    window.kinds=[]
     window.ports=[{path:'COM41',serial:'USB-A',vid:0x303a,pid:0x1001},
                   {path:'COM42',serial:'UART-B',vid:0x1234,pid:2}]
     window.drop=path=>emit('serial-lost',{path,error:'unplugged'})
@@ -34,12 +36,24 @@ const fixture = await build({
       if(cmd==='bridge_status')return ''
       if(cmd!=='serial_write')throw Error('Unhandled '+cmd)
       window.writes++
+      const kind=args.data[0]===0xc3 ? args.data[9] : ((args.data[18]&15)<<4)|(args.data[19]&15)
+      window.kinds.push(kind)
+      if(window.dropOnBytes && kind===32){
+        window.dropOnBytes=false
+        await window.drop(args.path)
+        return
+      }
       const fail=window.failTx && args.data[9]===33
       const out=await window.c3pipe(args.path,args.data,fail)
       if(window.hideResult && args.data[9]===33)return
-      if(args.data[9]===4 && window.onLeave){
-        out[0].push(...window.onLeave)
+      if(kind===4 && window.onLeave){
+        out[args.path==='COM41'?0:1].push(...window.onLeave)
         window.onLeave=null
+      }
+      if(kind===4 && window.earlyBytes){
+        const data=window.earlyBytes
+        window.earlyBytes=null
+        setTimeout(()=>window.injectRx(args.path,data),125)
       }
       for(let k=0;k<2;k++){
         const bytes=out[k]
@@ -99,6 +113,17 @@ try {
   assert.equal(await page.evaluate(() => window.writes), 0)
   console.log('PASS native USB fragmented passive CAN, raw RX counted once, no probe or TX')
   const initial = await call('enter', a)
+  const modern=initial.status.fw==='2.0.6'
+  if(process.env.C3_EXPECT_FW)assert.equal(initial.status.fw,process.env.C3_EXPECT_FW)
+  if(modern){
+    assert.ok(initial.status.radio.powered && initial.remote.radio.powered)
+    assert.equal(initial.status.radio.saved,'auto')
+    assert.ok(initial.status.radio.active && initial.remote.radio.active)
+  }else{
+    assert.equal(initial.status.radio,undefined)
+    assert.ok(!await page.evaluate(()=>window.kinds.includes(15)))
+  }
+  console.log('PASS firmware '+initial.status.fw+' radio readback and request compatibility')
   assert.equal(initial.status.viaUSB, true)
   assert.equal(initial.peer.baud, 115200)
   assert.equal(initial.remote.mac, initial.status.peer)
@@ -113,6 +138,8 @@ try {
   assert.equal(after.peer.name, '远端')
   assert.equal(after.config.name, '现场主机')
   assert.equal(after.config.enc, false)
+  assert.ok(after.testNeedsApply)
+  await assert.rejects(call('startTest',a,'speed'),/先退出配置/)
   await call('exit', a)
   await call('connect', b, b, { bits: 7, baud: 57600, parity: 'even' })
   await page.locator('.sessions button').filter({hasText:b}).click()
@@ -141,6 +168,12 @@ try {
   assert.equal(second.status.viaUSB, false)
   assert.equal(second.config.bits, 7)
   assert.equal(second.peer.name, '现场主机')
+  const raw7=[0x49,0x57,0,0x40,0x50,0x7f]
+  await page.evaluate(data=>{window.onLeave=data},raw7)
+  await call('exit',b)
+  assert.deepEqual((await call('log',b)).at(-1).bytes,raw7)
+  await call('enter',b)
+  console.log('PASS fragmented seven-bit LEAVE followed by raw data in the same read')
   await call('setParams', b, { bits: 8, baud: 230400, parity: 'none' }, {})
   await call('exit', b)
   const last = await page.evaluate(() => window.opens.at(-1))
@@ -151,7 +184,27 @@ try {
     () => window.opens.length === 4 && window.C3.cmd('state', [], 'COM42').state === 'open',
   )
   assert.equal(await page.evaluate(() => window.writes), n)
+  assert.ok((await call('state',b)).requiresConfig)
+  await assert.rejects(call('send',b,payload),/重新确认/)
+  assert.equal(await page.evaluate(() => window.writes), n)
   await call('enter', a)
+  if(modern){
+    await call('setParams',a,{radio:'balanced'},{radio:'balanced'})
+    const saved=await call('state',a)
+    assert.equal(saved.status.radio.saved,'balanced')
+    assert.equal(saved.remote.radio.saved,'balanced')
+    assert.ok(saved.testNeedsApply)
+    await assert.rejects(call('startTest',a,'speed'),/先退出配置/)
+    await call('exit',a)
+    await call('enter',a)
+    await call('startTest',a,'speed')
+    const live=await call('state',a)
+    assert.equal(live.test.localRadio.active,'balanced')
+    assert.equal(live.test.remoteRadio.active,'balanced')
+    assert.ok(live.test.rate>0)
+    await call('stopTest',a)
+    console.log('PASS dual actual radio rates during throughput test and apply-before-test guard')
+  }
   await call('setParams', a, {mode:4,usbEnd:true}, {mode:4,usbEnd:false,listen:false})
   await call('exit', a)
   const remoteTicket = await call('sendCan',a,frame)
@@ -183,6 +236,14 @@ try {
   assert.deepEqual((await call('log', a)).at(-1).frame, frame)
   console.log('PASS confirmed M06 keeps its CAN payload accounting and script decoding')
   const txBefore=(await call('state',a)).tx
+  const canWrites=()=>page.evaluate(()=>window.kinds.filter(k=>k===33).length)
+  const sentBefore=await canWrites()
+  for(const invalid of [{ext:'true'},{rtr:0},{dlc:1},{rtr:true},{data:[255,0,1,2,3,4,5,-1]}]){
+    await assert.rejects(call('sendCan',a,{...frame,...invalid}),/CAN 帧参数无效/)
+  }
+  assert.equal(await canWrites(),sentBefore)
+  assert.equal((await call('canStatus',a)).written,0)
+  console.log('PASS invalid script CAN arguments return no ticket and write no frame')
   const seq=await call('sendCan',a,frame)
   assert.ok(seq>0)
   await call('queryCan',a)
@@ -213,6 +274,42 @@ try {
   assert.equal(interrupted.unknown,1)
   assert.equal(interrupted.ready,false)
   console.log('PASS M06 receipt, live counters, traffic isolation and lost-port cancellation')
+  const lostWrites=await page.evaluate(()=>window.writes)
+  await page.waitForFunction(()=>window.C3.cmd('state',[],'COM41').state==='open')
+  const reconnected=await call('state',a)
+  assert.deepEqual([reconnected.config,reconnected.peer,reconnected.status,reconnected.remote],[null,null,null,null])
+  assert.ok(reconnected.requiresConfig)
+  await assert.rejects(call('sendCan',a,frame),/重新确认/)
+  await assert.rejects(call('send',a,payload),/重新确认/)
+  await call('queryCan',a)
+  assert.equal(await page.evaluate(()=>window.writes),lostWrites)
+  await inject(a,wire)
+  assert.equal((await call('state',a)).rx-reconnected.rx,wire.length)
+  await page.evaluate(()=>{window.hideResult=false})
+  const restored=await call('enter',a)
+  assert.equal(restored.requiresConfig,false)
+  if(modern)assert.equal(restored.status.radio.powered,false)
+  await call('exit',a)
+  assert.ok(await call('sendCan',a,frame)>0)
+  console.log('PASS reconnect invalidates routes and keeps passive RX until configuration refresh')
+  for(const [mode,usb] of [[5,'raw'],[5,'packet'],[7,'raw'],[7,'packet']]){
+    await call('enter',a)
+    await call('setParams',a,{mode,usb})
+    const start=(await call('state',a)).rx
+    const msg=[0,0x40,0x50,0xc3,0x7a,0x4c,0x32,0xff]
+    const tx=usb==='packet'?[...encode(op.bytes,0,Uint8Array.from(msg))]:msg
+    await page.evaluate(data=>{window.onLeave=data;window.earlyBytes=data},tx)
+    await call('exit',a)
+    assert.equal((await call('state',a)).rx-start,2*msg.length)
+    assert.deepEqual((await call('log',a)).slice(-2).map(row=>row.bytes),[msg,msg])
+  }
+  console.log('PASS M05/M07 raw and packet RX at the LEAVE boundary and 125 ms later')
+  const fragmentCount=()=>page.evaluate(()=>window.kinds.filter(k=>k===32).length)
+  const beforeDrop=await fragmentCount()
+  await page.evaluate(()=>{window.dropOnBytes=true})
+  await assert.rejects(call('send',a,Array(1900).fill(0x55)),/设备已断开/)
+  assert.equal(await fragmentCount(),beforeDrop+1)
+  console.log('PASS disconnect stops a multi-fragment write at its first chunk')
   await call('disconnect', a)
   await call('disconnect', b)
   assert.deepEqual(errors, [])

@@ -2,6 +2,7 @@
 import { computed, ref, reactive, markRaw } from 'vue'
 import { Plus, Send, Square, Upload, X, Play, Download } from 'lucide-vue-next'
 import { send } from './engine'
+import { fileLimits, filePlan } from './engine/file'
 import { Samples, checkParser, compose, hex, widths, sums, saveTrace, loadTrace } from './data'
 import { run, pickFile, ensure, save, repeat, halt, serialBlock, type Workspace } from './work'
 import CaptureView from './CaptureView.vue'
@@ -51,6 +52,7 @@ function parse(){
 }
 const trace=ref<ReturnType<typeof loadTrace>>([])
 const file=ref<File>()
+const limits=computed(()=>fileLimits(s))
 async function choose(e:Event,replay=false){
   const f=pickFile(e)
   if(!f)return
@@ -64,15 +66,22 @@ async function choose(e:Event,replay=false){
 function sendFile(){
   const f=file.value
   if(!f||!f.size)return
+  const {limit,chunk}=filePlan(limits.value,w.fileLimit)
   w.fileStatus=f.name
-  let offset=0
+  let offset=0, next=0
   repeat(w,'文件',async(_,alive)=>{
-    const data=new Uint8Array(await f.slice(offset,offset+4096).arrayBuffer())
+    const start=performance.now()
+    if(start<next)return Math.ceil(next-start)
+    const data=new Uint8Array(await f.slice(offset,offset+chunk).arrayBuffer())
     if(!alive())return null
+    next=performance.now()+(limit?1000*data.length/limit:0)
     await send(s,data)
+    if(!alive())return null
     offset+=data.length
-    w.fileStatus=f.name+' · '+offset.toLocaleString()+' / '+f.size.toLocaleString()+' B'
-    return offset<f.size?0:null
+    w.fileStatus=f.name+' · 已提交至端口 '+offset.toLocaleString()+' / '+f.size.toLocaleString()+' B'
+    return offset<f.size?Math.ceil(next-start):null
+  },()=>{
+    if(offset<f.size)w.fileStatus+=' · 已停止'
   })
 }
 function play(){
@@ -124,10 +133,16 @@ function play(){
         </div>
       </template>
       <template v-else-if="w.tool==='文件与回放'">
+        <div class="toolbar filters" v-if="limits">
+          <label>文件限速 <input type="number" min="0" :max="limits.max||undefined" v-model.number="w.fileLimit" :disabled="w.jobs.has('文件')"> B/s</label>
+          <small>0 为自动 · {{limits.source}} · {{limits.automatic?limits.automatic.toLocaleString()+' B/s':'不限速'}}</small>
+          <small v-if="limits.max">自定义上限 {{limits.max.toLocaleString()}} B/s</small>
+        </div>
+        <div v-else class="notice">请先读取对端 UART 参数以确定文件限速。</div>
         <div class="row wrap">
           <label class="file"><Upload/>选择原始文件<input hidden ref="input" type="file" @change="choose($event)"></label>
           <span class="flex break">{{file?.name}} {{file?file.size+' B':'按原始字节发送，不附加校验'}}</span>
-          <button :disabled="!!blocked||!file?.size||w.jobs.has('文件')" @click="sendFile"><Send/>发送文件</button>
+          <button :disabled="!!blocked||!file?.size||!limits||w.jobs.has('文件')" @click="run(sendFile)"><Send/>发送文件</button>
         </div>
         <div class="toolbar">
           <select v-model="w.traceDir" aria-label="记录方向"><option value="rx">RX</option><option value="tx">TX</option></select>
