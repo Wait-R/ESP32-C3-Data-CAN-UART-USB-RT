@@ -1,0 +1,387 @@
+"""C3Link 实机验收。从两台已知身份的 M06 设备开始，结束后恢复各自的配置。"""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
+from pathlib import Path
+import re
+import struct
+import sys
+import time
+
+import hwlib as H
+
+
+class CheckFailed(RuntimeError):
+    pass
+
+
+def check(condition, failure):
+    if not condition:
+        raise CheckFailed(failure)
+
+
+def normalize_mac(value):
+    raw = str(value)
+    if not re.fullmatch(r"(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}|[0-9a-fA-F]{12}", raw):
+        raise ValueError("需要完整 6 字节单播 MAC")
+    text = raw.replace(":", "").replace("-", "")
+    if int(text, 16) == 0 or int(text[:2], 16) & 1:
+        raise ValueError("需要完整 6 字节单播 MAC")
+    return bytes.fromhex(text).hex(":").upper()
+
+
+def devices_for(macs, devices):
+    """只有两个指定序列号都存在且唯一，才允许打开串口。"""
+    check(len(macs) == 2 and macs[0] != macs[1], "A、B 必须是两块不同的板")
+    matches = {mac: [] for mac in macs}
+    for dev in devices:
+        if (dev.vid, dev.pid) != (0x303A, 0x1001):
+            continue
+        try:
+            mac = normalize_mac(dev.serial_number)
+        except ValueError:
+            continue
+        if mac in matches:
+            matches[mac].append(dev.device)
+    check(all(len(ports) == 1 for ports in matches.values()), "缺少目标设备或序列号重复")
+    names = [matches[mac][0] for mac in macs]
+    check(names[0] != names[1], "两个身份映射到同一个串口")
+    return names
+
+
+@contextmanager
+def connect(macs):
+    import serial
+    from serial.tools.list_ports import comports
+
+    names = devices_for(macs, comports())
+    with ExitStack() as cleanup:
+        ports = []
+        for name in names:
+            usb = serial.Serial(port=None, baudrate=115200, timeout=0.01, write_timeout=1)
+            usb.port, usb.rts, usb.dtr = name, False, True
+            usb.open()
+            cleanup.callback(usb.close)
+            ports.append(H.Port(usb))
+        time.sleep(1.5)
+        yield ports
+
+
+@contextmanager
+def session(port):
+    # A guest can still be waiting for its peer's release heartbeat.
+    for attempt in range(4):
+        try:
+            port.command(H.CMD_ENTER, H.GATE)
+            break
+        except H.DeviceError as err:
+            if err.code != 6 or attempt == 3:
+                raise
+            time.sleep(0.4)
+    try:
+        yield
+    finally:
+        try:
+            port.command(H.CMD_LEAVE)
+        finally:
+            # Hardware is reconfigured after the LEAVE response (+110 ms).
+            # Allow time for peer release and the 450 ms radio shutdown window.
+            time.sleep(0.95)
+
+
+class Rig:
+    """索引 0/1 是命令行明确指定的 A/B。每次运行只使用本次采集的配置。"""
+
+    def __init__(self, ports, macs, log):
+        self.ports = ports
+        self.macs = macs
+        self.log = log
+        self.baseline = []
+        self.current = []
+        self.written = [set(), set()]
+
+    def read(self, i, *, paired=False):
+        deadline = time.monotonic() + 8
+        while True:
+            snaps = H.parse_snapshots(self.ports[i].command(H.CMD_READ))
+            for j, snap in enumerate(snaps):
+                idx = i ^ j
+                check(snap.mac == self.macs[idx], f"{'AB'[idx]} 设备身份改变")
+                check(snap.cfg.pack() == snap.raw[:52], "参数无法无损重编码")
+                if idx < len(self.baseline):
+                    original = self.baseline[idx]
+                    check((snap.fw, snap.peer) == (original.fw, original.peer), "固件或绑定发生变化")
+            if not paired or (snaps.remote and all(s.synced and s.radio_on for s in snaps)):
+                return snaps
+            check(time.monotonic() < deadline, "双端未恢复同步")
+            time.sleep(0.25)
+
+    def prepare(self, suite):
+        check(self.macs[0] != self.macs[1], "两端身份重复")
+        for i, port in enumerate(self.ports):
+            with session(port):
+                snap = self.read(i).local
+                check(snap.mode == 6 and snap.config_via_usb and snap.radio_on is False,
+                      "请预先将两台设备设为 M06，使用原生 USB 独立台架")
+                check(not (snap.hot or snap.temp_alarm or snap.pairing), "温度或配对状态异常")
+                check((snap.fw_major, snap.fw_minor) == (2, 0)
+                      and snap.fw_patch >= (6 if suite == "radio" else 5), "固件版本不支持此测试")
+                self.baseline.append(snap)
+                self.current.append(snap.cfg)
+            port.set_wire_mode("can")
+        if suite == "radio":
+            check(all(s.peer == self.macs[1-i] for i, s in enumerate(self.baseline)),
+                  "两端必须预先相互绑定")
+            check(self.current[0].enc == self.current[1].enc, "两端原始加密开关不同")
+        self.log.info("已验证两端身份及基线", firmware=[x.fw for x in self.baseline],
+                      can=[x.cfg.can for x in self.baseline])
+
+    def apply(self, i, cfg, peer=None):
+        indices = (i,) if peer is None else (i, 1-i)
+        desired = (cfg,) if peer is None else (cfg, peer)
+        if peer is not None:
+            H.validate_dual_pair(cfg, peer)
+        payload = b"".join(c.pack() for c in desired)
+        with session(self.ports[i]):
+            before = self.read(i, paired=peer is not None)
+            changed = []
+            for j, s, c in zip(indices, before, desired):
+                check(self.current[j] == s.cfg, "外部配置已变化，停止测试")
+                check(c.enc == s.cfg.enc, "台架不更改加密开关")
+                if c != s.cfg:
+                    changed.append((j, c))
+            if changed:
+                # A timeout does not guarantee that the APPLY did not persist.
+                for j, c in changed:
+                    self.written[j] = {self.current[j], c}
+                self.ports[i].command(H.CMD_APPLY, payload)
+                after = self.read(i, paired=peer is not None)
+                for j, s, c in zip(indices, after, desired):
+                    check(s.cfg == c, f"{'AB'[j]} 保存后回读不一致")
+                    self.current[j] = c
+                    if self.written[j]:
+                        self.written[j] = {c}
+
+    def restore(self):
+        errors = []
+        for i, port in enumerate(self.ports):
+            if not self.written[i]:
+                continue
+            try:
+                # Recovery gets a fresh parser even when the last transfer was truncated.
+                recovery = H.Port(port.serial)
+                recovery.seq = port.seq
+                self.ports[i] = recovery
+                with session(recovery):
+                    observed = self.read(i).local
+                    original = self.baseline[i]
+                    if observed.cfg != original.cfg:
+                        check(observed.cfg in self.written[i], "检测到外部配置，跳过恢复")
+                        recovery.command(H.CMD_APPLY, original.raw[:52])
+                        check(self.read(i).local.raw[:52] == original.raw[:52], "恢复回读不一致")
+                self.log.info(f"{'AB'[i]} 已确认原配置")
+            except Exception as exc:
+                errors.append(f"{'AB'[i]} 恢复失败，{exc}")
+        check(not errors, " / ".join(errors))
+
+    def run(self, suite):
+        self.prepare(suite)
+        try:
+            {"can": self.can_matrix, "radio": self.radio_matrix, "uart": self.uart_matrix}[suite]()
+        except (Exception, KeyboardInterrupt) as exc:
+            self.log.fail("业务测试中断", error=f"{type(exc).__name__} {exc}")
+            raise
+        finally:
+            self.restore()
+        self.log.pass_(suite)
+
+    def counters(self):
+        return [p.read_can_stats() for p in self.ports]
+
+    def compare_stats(self, start, expected):
+        for label, a, b, counts in zip("AB", start, self.counters(), expected):
+            delta = H.can_stats_delta(a, b)
+            changed = {k: v for k, v in delta.named.items() if v}
+            check(changed == counts, f"{label} 统计增量 {changed}，预期 {counts}")
+
+    def capture(self, duration):
+        end = time.monotonic() + duration
+        while time.monotonic() < end:
+            for port in self.ports:
+                port.poll()
+        rows = []
+        for port in self.ports:
+            check(not (port.parser.pending or port.data or port.replies or port.stats), "半帧或意外数据")
+            rows.append((port.drain_can_receipts(), port.drain_can_frames()))
+        return rows
+
+    def can_send(self, src, frames, *, status=0):
+        sender = self.ports[src]
+        tickets = [sender.send_can(f, receipt=True) for f in frames]
+        events = self.capture(0.4 if len(frames) > 1 else 0.16)
+        src_receipts, src_frames = events[src]
+        dst_receipts, dst_frames = events[1-src]
+        check(not src_frames and not dst_receipts, "数据帧或回执来自错误端口")
+        check([(r.seq, r.code) for r in src_receipts] == [(t, status) for t in tickets],
+              f"{'AB'[src]} 回执缺失、重复、乱序或状态不符，期望状态 {status}")
+        expected = [] if status == 2 else [(0, f.wire_key) for f in frames]
+        check([(f.seq, f.wire_key) for f in dst_frames] == expected,
+              "对端 CAN 帧缺失、重复、乱序、序号或内容不符")
+
+    def can_matrix(self):
+        for rate in H.CAN_RATES:
+            for i in (0, 1):
+                self.apply(i, replace(self.current[i], can=rate, listen=0))
+            before = self.counters()
+            self.can_send(0, [H.CanFrame(0x123, bytes(range(8)))])
+            self.can_send(1, [H.CanFrame(0x1ABCDE, bytes(reversed(range(8))), ext=True)])
+            self.compare_stats(before, [dict(submitted=1, tx_ok=1, received=1)] * 2)
+            self.log.pass_("CAN 双向标准帧与扩展帧", bit_s=rate)
+
+        for i in (0, 1):
+            self.apply(i, replace(self.current[i], can=500000))
+        before = self.counters()
+        for ext, ident, n in ((False, 0x111, 0), (False, 0x222, 4), (False, 2047, 8),
+                              (True, 0x18FF0100, 0), (True, 0x1FFFFFFF, 1), (True, 0x18FF0200, 8)):
+            for i in (0, 1):
+                self.can_send(i, [H.CanFrame(ident, ext=ext, dlc=n, rtr=True)])
+        self.compare_stats(before, [dict(submitted=6, tx_ok=6, received=6)] * 2)
+        self.log.pass_("六种 RTR 双向")
+
+        before = self.counters()
+        self.can_send(0, [H.CanFrame(0x200+i, bytes([i]) * (i % 9), ext=(i % 3 == 0))
+                          for i in range(24)])
+        self.compare_stats(before, [dict(submitted=24, tx_ok=24), dict(received=24)])
+        self.log.pass_("24 帧突发逐帧有序")
+
+        before = self.counters()
+        malformed = [
+            struct.pack("<BBI", 4, 0, 0x100), struct.pack("<BBIB", 0, 1, 0x800, 0xAA),
+            struct.pack("<BBI", 0, 9, 0x100) + bytes(range(9)),
+            struct.pack("<BBIB", 0, 2, 0x100, 1),
+            struct.pack("<BBI", 1, 0, 0x20000000), b"\x00\x01",
+        ]
+        for port in self.ports:
+            for body in malformed:
+                port.write(H.encode_frame(H.TYPE_CAN_FRAME, port._next_seq(), body))
+                check(self.capture(0.1) == [([], []), ([], [])], "非法报文触发了 CAN 输出或回执")
+        self.compare_stats(before, [dict(invalid=len(malformed))] * 2)
+        self.log.pass_("两端各六类非法输入")
+
+        self.apply(1, replace(self.current[1], listen=1))
+        before = self.counters()
+        self.can_send(1, [H.CanFrame(0x5A5, b"reject")], status=2)
+        for i in range(5):
+            self.can_send(0, [H.CanFrame(0x5A5+i, bytes([i])*6, ext=bool(i % 2))], status=1)
+        self.compare_stats(before, [dict(submitted=5, tx_fail=5, ack_error=5),
+                                    dict(tx_lost=1, received=5)])
+        self.log.pass_("仅 B 监听，拒发码 02，A 五次均为 01，B 标准与扩展帧内容一致")
+
+    def check_profiles(self, selected):
+        data = self.ports[0].command(H.CMD_RATE)
+        check(len(data) == 8, "缺少远端的实际无线状态")
+        applied = []
+        for label, (active, target, flags, saved) in zip("AB", struct.iter_unpack("<4B", data)):
+            ok = saved == selected and active in (1, 2, 3) and target == active and flags == 1
+            check(ok and (selected == 0 or active == selected),
+                  f"{label} 目标档位 {selected} 尚未生效，实际 {active}，"
+                  f"尝试档 {target}，已保存 {saved}，标志 0x{flags:02X}")
+            applied.append(H.RADIO_NAMES[active])
+        return applied
+
+    def echo(self, port, *, packet=False, bits=8, size=4096):
+        data = bytes((i * 61 + 5) % (1 << bits) for i in range(size))
+        port.set_wire_mode("packet" if packet else "raw", parse=packet)
+        try:
+            result = port.exchange(data, timeout=4, extra_grace=0.15)
+            check(result.ok and not port.parser.pending and not port.replies
+                  and not port.can_in and not port.receipts and not port.stats,
+                  f"回环失败，首处差异 {result.first_diff}，收到 {result.received_len}/{size}")
+        finally:
+            port.set_wire_mode("none")
+
+    def radio_matrix(self):
+        for i in (1, 0):
+            self.apply(i, replace(self.current[i], mode=3, usb_end=1-i, packet=0, radio=1,
+                                  reliable=1, bits=8, parity=0, stop=1, baud=115200))
+        time.sleep(2)
+        a = self.ports[0]
+        with session(a):
+            self.read(0, paired=True)
+        self.echo(a)
+        self.log.pass_("M03 透明闭环")
+
+        for profile in H.RADIO_MODES:
+            configs = [replace(c, radio=profile, packet=0) for c in self.current]
+            self.apply(0, *configs)
+            # APPLY saves NVS. Only after LEAVE and a fresh handshake is START meaningful.
+            time.sleep(2)
+            with session(a):
+                snaps = self.read(0, paired=True)
+                check([s.cfg for s in snaps] == configs, "生效后两端配置不匹配")
+                initial = self.check_profiles(profile)
+                a.command(H.CMD_START, bytes([H.TEST_KIND_THROUGHPUT]))
+                try:
+                    time.sleep(3)
+                    running = self.check_profiles(profile)
+                    time.sleep(6)
+                    result = H.parse_test_result(a.command(H.CMD_TEST))
+                    check(result.is_throughput and result.rx > 0 and result.elapsed >= 8500
+                          and 0 <= result.tx-result.rx <= 1 and result.bytes_per_second > 0
+                          and result.bytes_per_second == result.rx * 900000 // result.elapsed
+                          and result.lost == result.retries == result.disconnects == 0,
+                          f"吞吐探测异常 {result.to_dict()}")
+                finally:
+                    a.command(H.CMD_STOP)
+                final = self.check_profiles(profile)
+            self.log.pass_(H.RADIO_NAMES[profile], active=[initial, running, final],
+                           bytes_per_second=result.bytes_per_second, unit="B/s",
+                           elapsed_ms=result.elapsed, rx=result.rx, tx=result.tx)
+        self.apply(0, replace(self.current[0], packet=1, radio=1),
+                   replace(self.current[1], radio=1))
+        time.sleep(2)
+        with session(a):
+            self.read(0, paired=True)
+            self.check_profiles(1)
+        self.echo(a, packet=True)
+        self.log.pass_("M03 封装闭环")
+
+    def uart_matrix(self):
+        for i, port in enumerate(self.ports):
+            for baud, bits, parity, stop, packet in ((115200, 8, 0, 1, 0), (9600, 7, 2, 2, 0),
+                                                    (230400, 8, 2, 1, 0), (460800, 8, 1, 1, 0),
+                                                    (921600, 8, 0, 1, 0), (115200, 8, 0, 1, 1)):
+                cfg = replace(self.current[i], mode=5, packet=packet, baud=baud, bits=bits,
+                              parity=parity, stop=stop)
+                self.apply(i, cfg)
+                self.echo(port, bits=bits, packet=bool(packet), size=129 if bits == 7 else 4096)
+                self.log.pass_("M05 回环", side="AB"[i], baud=baud, bits=bits, stop=stop,
+                               parity=parity, packet=packet)
+            self.apply(i, replace(self.current[i], mode=7, packet=0))
+            self.echo(port)
+            self.log.pass_("M07 USB 原路回环", side="AB"[i])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suite", choices=("can", "radio", "uart"))
+    parser.add_argument("--mac-a", required=True, type=normalize_mac)
+    parser.add_argument("--mac-b", required=True, type=normalize_mac)
+    parser.add_argument("--report", type=Path, help="可选的本地 JSON 验收报告")
+    args = parser.parse_args()
+    if args.report and (args.report.suffix.lower() != ".json" or args.report.exists()):
+        parser.error("--report 请指定新的 .json 文件，保留已有结果")
+    macs = [args.mac_a, args.mac_b]
+    with H.Results(args.suite, json_path=args.report, echo=True) as log:
+        try:
+            with connect(macs) as ports:
+                Rig(ports, macs, log).run(args.suite)
+        except (Exception, KeyboardInterrupt) as exc:
+            log.fail(args.suite, error=f"{type(exc).__name__} {exc}")
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
