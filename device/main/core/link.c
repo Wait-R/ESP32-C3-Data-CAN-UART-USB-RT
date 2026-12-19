@@ -3,7 +3,7 @@
  * @brief ESP-NOW 点对点链路层：代次同步、可靠业务、心跳、测试与远端配置 RPC。
  *
  * 无线帧由 20 字节头加负载组成。普通单播消息类型为 1～9，广播类型为
- * 128 以上的配对消息。双方通过本端代次（epoch）和对端已见代次（seen）
+ * 128 以上的配对和变更消息。双方通过本端代次（epoch）和对端已见代次（seen）
  * 确认缓存代次：本端清空队列并更新代次后，只有看到对端在帧头回显新代次
  * 才认为同步完成。普通丢包只在原序号上重传，不推进代次；只有配置切换、
  * 过温保护/恢复和重新绑定等主动清理才更新代次。
@@ -16,7 +16,7 @@
  * 20 字节无线头布局：
  * - [0..2] 固定 C3 4C 02；[3] 消息类型；
  * - [4..7] 本端 epoch；[8..11] 本端已见对端 epoch；[12..15] 消息序号；
- * - [16] 标志位：bit0 本端管理、bit1 过温、bit2 已被对端管理、bit3 切换延迟；
+ * - [16] bit0 本端管理、bit1 过温、bit2 已被对端管理、bit3 切换延迟、bit7 支持变更确认。
  * - [17] 低 7 位为业务模式，最高位为 usb_end；
  * - [18..19] 本端配置会话剩余毫秒数（仅本端处于管理且最近 60 秒有有效命令时非 0）。
  *
@@ -40,7 +40,7 @@ bool air(unsigned k, uint32_t seq, const uint8_t *body, unsigned n)
     wr32(p + 8, g.seen);
     wr32(p + 12, seq);
     bool manage = g.host && !g.standalone;
-    p[16] = manage | (g.hot << 1) | (g.guest << 2) | (g.delayed << 3);
+    p[16] = 0x80 | manage | (g.hot << 1) | (g.guest << 2) | (g.delayed << 3);
     p[17] = cfg_now.mode | (cfg_now.usb_end << 7);
     if (manage && age(g.last_host) < 60000)
         wr16(p + 18, 60000 - age(g.last_host));
@@ -110,6 +110,7 @@ static void remote_state(const uint8_t *p)
         g.fence = false;
     }
     g.remote_hot = (p[16] & 2) != 0;
+    g.remote_v6 = (p[16] & 0x80) != 0;
     g.peer_host = host;
     if (host && !g.host) {
         if (!g.guest && !changed)
@@ -151,7 +152,7 @@ static void remote_state(const uint8_t *p)
 void c3_receive(const uint8_t mac[6], const uint8_t *p, size_t n, int rssi, uint32_t now)
 {
     g.now = now;
-    if (!g.radio_on || (g.standalone && !g.pair.seeking && !g.pair.stage))
+    if (!g.radio_on)
         return;
     if (n < HEAD || n > C3_MTU || p[0] != 0xc3 || p[1] != 0x4c || p[2] != 2 || !rd32(p + 4) ||
         !memcmp(mac, g.mac, 6))
@@ -159,8 +160,15 @@ void c3_receive(const uint8_t mac[6], const uint8_t *p, size_t n, int rssi, uint
     unsigned k = p[3];
     const uint8_t *b = p + HEAD;
     n -= HEAD;
+    if (k == CHANGE) {
+        change_receive(mac, b, n);
+        return;
+    }
+    if (g.standalone && !g.pair.seeking && !g.pair.stage)
+        return;
     if (k >= DISCOVER || k == TRIAL || k == TRIAL_OK) {
-        pair_rx(mac, k, b, n);
+        if ((p[16] & 0x80) && !change_pending())
+            pair_rx(mac, k, b, n);
         return;
     }
     if (g.pair.trial || (g.standalone && (!g.pair.provisional || k != HEART)))
@@ -239,7 +247,7 @@ static bool measure(void)
     if (!t->kind || g.hot || g.remote_hot)
         return false;
     if (t->waiting) {
-        if (age(t->last) < (g.rate == 3 ? 180u : 60u))
+        if (age(t->last) < (g.active_rate == 3 ? 180u : 60u))
             return false;
         if (!t->bytes) {
             if (air(PROBE, t->seq, NULL, t->kind == 1 ? 32 : 900)) {
@@ -296,6 +304,8 @@ static void standalone_tick(void)
     if (g.pair.seeking || g.pair.stage) {
         if (!g.pair.provisional)
             return;
+    } else if (change_pending() || g.change_send) {
+        return;
     } else if (!g.nv.bound || due(g.radio_sleep_at)) {
         if (!g.h->radio_power(false)) {
             c3_fault(0, 1, g.now);
@@ -306,6 +316,7 @@ static void standalone_tick(void)
         g.compatible = g.active_test = g.ack = false;
         g.seen = g.reply_n = 0;
         g.rssi = 0;
+        g.active_rate = 0;
         return;
     }
     if (age(g.last_heart) >= 120 && air(HEART, 0, NULL, 0))
@@ -331,6 +342,18 @@ static void standalone_tick(void)
  */
 void radio_tick(void)
 {
+    if (g.radio_fault && !g.standalone && due(g.radio_retry) && !g.busy &&
+        !g.pair.trial && !g.pair.provisional) {
+        g.radio_retry = g.now + 500;
+        if (wake_radio())
+            configure_radio();
+    }
+    if ((change_pending() || g.change_send) && !g.radio_on && due(g.radio_retry)) {
+        g.radio_retry = g.now + 500;
+        wake_radio();
+    }
+    if (change_tick())
+        return;
     if (!g.radio_on)
         return;
     if (!g.standalone && g.linked && age(g.contact) >= 1800) {
@@ -382,7 +405,8 @@ void radio_tick(void)
     }
     if (!g.linked || !g.synced)
         return;
-    if (g.req_n && age(g.req_at) >= 100) {
+    if (g.req_n && !(g.req[0] == APPLY && g.req_n == CFG + 5 && g.change_reply) &&
+        age(g.req_at) >= 100) {
         if (air(REQUEST, g.rpc, g.req, g.req_n))
             g.req_at = g.now;
         return;
@@ -390,7 +414,7 @@ void radio_tick(void)
     if (measure() || c3_paused() || local() || !g.compatible || !g.count)
         return;
     Block *d = &g.up[g.first];
-    unsigned timeout = g.rate == 3 ? 110 : 14;
+    unsigned timeout = g.active_rate == 3 ? 110 : 14;
     if (d->started && age(d->sent) < timeout)
         return;
     if (!d->started && d->kind == BYTES && d->n < PAYLOAD && age(d->stamp) < 3)

@@ -16,6 +16,11 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot 'nodes
 if ($LASTEXITCODE) { throw 'C test build failed' }
 & $bin
 if ($LASTEXITCODE) { throw 'Device tests failed' }
+$recoveryBin = Join-Path $build 'recovery-test.exe'
+gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot 'recovery.c') $files -o $recoveryBin
+if ($LASTEXITCODE) { throw 'Recovery test build failed' }
+& $recoveryBin
+if ($LASTEXITCODE) { throw 'Transaction or radio fault tests failed' }
 $wiredBin = Join-Path $build 'wired-test.exe'
 gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot 'wired_test.c') $files -o $wiredBin
 if ($LASTEXITCODE) { throw 'TWAI host test build failed' }

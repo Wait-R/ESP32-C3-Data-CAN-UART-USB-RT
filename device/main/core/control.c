@@ -5,8 +5,8 @@
  * 主机通过 ENTER 进入配置后，本端处于 host 状态；已配对的对端可通过
  * 无线 REQUEST/RESPONSE 在本端处于 guest 状态时进行限时远程配置。APPLY
  * 支持单端 52 字节配置和双端 104 字节配置（本端在前、对端在后）：双端
- * 模式先检查两端兼容性，再通过 RPC 让对端暂存其配置，双方都成功后本端
- * 才提交 pending 配置。READ 在已绑定且链路连通时合并两端快照。本文件只
+ * 模式先检查两端兼容性。普通更新由对端先保存，修改加密则通过 change.c
+ * 确认后再启用。READ 在已绑定且链路连通时合并两端快照。本文件只
  * 更新核心状态和待发应答缓冲，实际写出由 wire_tick() 完成。
  */
 #include "internal.h"
@@ -114,7 +114,7 @@ static void snapshot(uint8_t *p)
     wr16(p + 14, g.temp);
     wr16(p + 16, g.stats.peak);
     p[18] = 0x20;
-    p[19] = 5;
+    p[19] = 6;
     wr32(p + 20, age(g.boot) / 1000);
     wr32(p + 24, g.rx);
     wr32(p + 28, g.tx);
@@ -207,14 +207,26 @@ static void hash(const Settings *s, const uint8_t *pw, unsigned n, uint8_t *dige
     memset(in, 0, sizeof in);
 }
 
-/**
- * @brief 发起一次远端配置 RPC 请求。
- *
- * req[0] 为操作码（READ/APPLY），后接可选负载（APPLY 时为对端配置的
- * 52 字节，由调用者保证请求长度合法）。记录开始时间、把最近重发时间
- * 设为 500 ms 前以便下一 tick 立即发送、保存原主机请求序号 req_id 供
- * 最终应答关联，并递增本端 RPC 序号（作为无线 REQUEST 的 seq）。
- */
+/** @brief 驱动确认档位、目标、状态位和保存的预设各占一个字节。 */
+static void radio_status(uint8_t *out)
+{
+    unsigned active = g.radio_on ? g.active_rate : 0;
+    unsigned target = (g.pair.trial || g.pair.provisional) ? 3 : g.rate;
+    out[0] = active;
+    out[1] = g.radio_on ? target : 0;
+    out[2] = g.radio_on | (g.radio_fault << 1) | (g.fault << 2) |
+             ((active == 2 && target != 2) << 3) | (change_pending() << 4);
+    out[3] = cfg_now.radio;
+}
+
+void change_response(unsigned code)
+{
+    if (g.host && g.req_n && g.req[0] == APPLY) {
+        respond(g.port, APPLY, g.req_id, code, NULL, 0);
+        g.req_n = 0;
+    }
+}
+
 static void begin_rpc(unsigned k, unsigned id, const uint8_t *data, unsigned n)
 {
     g.req[0] = k;
@@ -232,8 +244,8 @@ static void begin_rpc(unsigned k, unsigned id, const uint8_t *data, unsigned n)
  *
  * 仅在本端为 guest、不是本端主机且没有临时配对绑定时处理；否则忽略。
  * 记录请求序号 reply_id，先构造 2 字节应答头（操作码、结果码 0）。
- * READ（长度 1）追加 140 字节本端快照；APPLY（长度 53）解码并保存请求中
- * 的配置，解码或保存失败把结果码置为 8；其他操作或长度不生成应答。
+ * READ 追加 140 字节快照，RADIO_STATUS 追加 4 字节状态。普通 APPLY 长度
+ * 为 53，加密变更另带 4 字节事务号。解码或保存失败返回 8。
  * 应答由 radio_tick() 以 RESPONSE 帧优先发出。
  */
 void remote_req(uint32_t id, const uint8_t *p, unsigned n)
@@ -247,9 +259,23 @@ void remote_req(uint32_t id, const uint8_t *p, unsigned n)
     if (p[0] == READ && n == 1) {
         snapshot(g.reply + 2);
         g.reply_n += SNAP;
+    } else if (p[0] == RADIO_STATUS && n == 1) {
+        radio_status(g.reply + 2);
+        g.reply_n += 4;
+    } else if (p[0] == APPLY && n == 1 + CFG + 4) {
+        Settings next = g.nv;
+        uint32_t tx = rd32(p + 1 + CFG);
+        if (!tx || !decode(&next.cfg, p + 1))
+            g.reply[1] = 8;
+        else if (tx == g.change.id && g.change.kind == CHANGE_ENC && !g.change.leader) {
+            if (g.change.phase != PREPARED || memcmp(&next.cfg, &g.change.next.cfg, sizeof next.cfg))
+                g.reply[1] = 8;
+        } else if (!g.remote_v6 || cfg_now.enc == next.cfg.enc ||
+                   !change_stage(&g.nv, &next, CHANGE_ENC, false, tx))
+            g.reply[1] = 8;
     } else if (p[0] == APPLY && n == 1 + CFG) {
         C3Config c;
-        if (!decode(&c, p + 1) || !save_config(&c))
+        if (change_pending() || !decode(&c, p + 1) || c.enc != cfg_now.enc || !save_config(&c))
             g.reply[1] = 8;
     } else
         g.reply_n = 0;
@@ -261,8 +287,8 @@ void remote_req(uint32_t id, const uint8_t *p, unsigned n)
  * 只接受本端处于主机、存在待处理请求、响应序号等于当前 RPC 序号、长度
  * 至少 2 且操作码与请求一致、应答负载长度匹配的帧。
  * - READ：把本端快照与对端快照拼接成 280 字节，返回 READ 成功应答；
- * - APPLY：对端失败（结果码非 0）时本端返回结果码 8；对端成功后本端再
- *   保存 pending 配置，保存失败返回结果码 7，成功返回 0。
+ * - APPLY：对端失败返回 8，普通配置再保存本端。加密变更只有在对端
+ *   的 RPC 和变更确认均到达后才能提交，最终结果由 change_response 返回。
  * 成功处理 READ 或 APPLY 后清除待处理请求；不匹配或格式错误的应答被
  * 忽略，由超时逻辑兜底。
  */
@@ -275,6 +301,18 @@ void remote_reply(uint32_t id, const uint8_t *p, unsigned n)
         snapshot(buf);
         memcpy(buf + SNAP, p + 2, SNAP);
         respond(g.port, READ, g.req_id, 0, buf, sizeof buf);
+    } else if (p[0] == RADIO_STATUS && n == 6) {
+        uint8_t buf[8];
+        radio_status(buf);
+        memcpy(buf + 4, p + 2, 4);
+        respond(g.port, RADIO_STATUS, g.req_id, 0, buf, sizeof buf);
+    } else if (p[0] == APPLY && n == 2 && g.req_n == CFG + 5) {
+        if (p[1]) {
+            change_response(8);
+            change_cancel();
+        } else
+            g.change_reply = true;
+        return;
     } else if (p[0] == APPLY && n == 2) {
         unsigned code = p[1] ? 8 : save_config(&g.pending) ? 0 : 7;
         respond(g.port, APPLY, g.req_id, code, NULL, 0);
@@ -368,12 +406,26 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
         }
     } else if (!g.host || g.port != port)
         return;
-    else if (g.test.kind && k != STOP && k != TEST && k != LEAVE)
+    else if (g.test.kind && k != STOP && k != TEST && k != LEAVE && k != RADIO_STATUS)
         code = 6;
-    else if (g.pair.provisional && (k == APPLY || k == PASSWORD || k == PAIR))
+    else if ((g.pair.provisional || change_pending()) &&
+             (k == APPLY || k == PASSWORD || k == PAIR || k == START))
         code = 6;
     else {
         switch (k) {
+        case RADIO_STATUS:
+            if (n) {
+                code = 1;
+                break;
+            }
+            if (!g.standalone && g.linked && g.synced && g.remote_v6) {
+                g.last_host = g.now;
+                begin_rpc(k, id, NULL, 0);
+                return;
+            }
+            radio_status(buf);
+            len = 4;
+            break;
         case READ:
             if (!g.standalone && g.nv.bound && g.linked) {
                 g.last_host = g.now;
@@ -409,6 +461,24 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
                 }
                 g.pending = c;
                 g.last_host = g.now;
+                if (c.enc != cfg_now.enc) {
+                    if (!g.remote_v6 || !g.synced) {
+                        code = 9;
+                        break;
+                    }
+                    Settings next = g.nv;
+                    next.cfg = c;
+                    uint32_t tx = g.h->random() | 1;
+                    if (!change_stage(&g.nv, &next, CHANGE_ENC, true, tx)) {
+                        code = 7;
+                        break;
+                    }
+                    uint8_t body[CFG + 4];
+                    memcpy(body, data + CFG, CFG);
+                    wr32(body + CFG, tx);
+                    begin_rpc(k, id, body, sizeof body);
+                    return;
+                }
                 begin_rpc(k, id, data + CFG, CFG);
                 return;
             }
@@ -528,8 +598,15 @@ void control_tick(void)
             uint8_t buf[SNAP];
             snapshot(buf);
             respond(g.port, READ, g.req_id, 0, buf, SNAP);
-        } else
+        } else if (g.req[0] == RADIO_STATUS) {
+            uint8_t status[4];
+            radio_status(status);
+            respond(g.port, RADIO_STATUS, g.req_id, 0, status, sizeof status);
+        } else {
             respond(g.port, APPLY, g.req_id, 4, NULL, 0);
+            g.req_n = 0;
+            change_cancel();
+        }
         g.req_n = 0;
     }
 }

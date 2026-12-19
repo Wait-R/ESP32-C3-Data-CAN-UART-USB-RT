@@ -64,9 +64,9 @@ typedef struct {
  * 则中止对应的配置、配对或启动流程。
  */
 typedef struct {
-    /** @brief 读取持久化块；key 0=Settings，1=Stats，大小不符视为失败。 */
+    /** @brief 读取持久化块；key 0=Settings，1=Stats，2=ChangeRecord。 */
     bool (*load)(unsigned key, void *buf, size_t size);
-    /** @brief 写入并提交持久化块；key 0=Settings，1=Stats。 */
+    /** @brief 写入并提交持久化块；key 与读取相同。 */
     bool (*save)(unsigned key, const void *buf, size_t size);
     /** @brief 应用有线接口配置（UART1 参数与 CAN 节点启停）。 */
     bool (*apply)(const C3Config *cfg);
@@ -94,6 +94,8 @@ typedef struct {
     bool (*shared)(const uint8_t pub[65], uint8_t secret[32]);
     /** @brief 启停 Wi-Fi 和 ESP-NOW。重新启动后需要重新安装绑定对端。 */
     bool (*radio_power)(bool enabled);
+    /** 已由驱动接受的单播档位，未安装对端时返回 0。 */
+    unsigned (*actual_rate)(void);
 } C3Hal;
 
 /**

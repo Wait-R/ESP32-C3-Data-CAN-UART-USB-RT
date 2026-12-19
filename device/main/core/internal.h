@@ -26,18 +26,19 @@ enum {
     STOP,      /**< 停止链路测试。 */
     PING,      /**< 保活。 */
     TEST,      /**< 读取 44 字节测试报告。 */
+    RADIO_STATUS, /**< 15，实际单播档、目标档、射频状态及已保存预设。 */
     BYTES = 32, /**< 业务块：UART1/USB 原始字节流。 */
     CAN_FRAME,  /**< 33，经典 CAN 报文，USB 非零序号请求发送回执。 */
     CAN_RESULT, /**< 34，控制器结果。 */
     CAN_STATS,  /**< 35，CAN 端运行计数。 */
     CAN_TRACK   /**< 36，M04 无线侧带 USB 序号的 CAN 报文。 */
 };
-/** @brief ESP-NOW 无线消息类型；128 及以上为广播配对消息。 */
+/** @brief ESP-NOW 消息类型。128 及以上为配对广播和变更确认。 */
 enum {
     HEART = 1,  /**< 心跳，携带本端代号和已见对端代号。 */
     DATA,       /**< 业务负载：首字节为块类型，其后为数据。 */
     ACK,        /**< 确认收到指定序号的数据块。 */
-    REQUEST,    /**< 远端配置请求：首字节为 READ/APPLY。 */
+    REQUEST,    /**< 远端配置请求，首字节为 READ、APPLY 或 RADIO_STATUS。 */
     RESPONSE,   /**< 远端配置应答：操作码、结果码及可选数据。 */
     PROBE,      /**< 链路测试探测（32 或 900 字节零填充）。 */
     PONG,       /**< 测试应答，回显探测序号。 */
@@ -48,7 +49,8 @@ enum {
     INVITE,     /**< 广播：邀请，携带发起方公钥。 */
     PROOF,      /**< 广播：公钥确认，携带证明哈希前 10 字节。 */
     COMMIT,     /**< 广播：提交，携带证明哈希第 10～19 字节。 */
-    ACCEPT      /**< 广播：接受，携带证明哈希第 20～29 字节。 */
+    ACCEPT,     /**< 广播：接受，携带证明哈希第 20～29 字节。 */
+    CHANGE      /**< 绑定或加密变更的认证确认，独立于单播密钥切换。 */
 };
 /** @brief 事件码；按 5 字节记录写入 Stats.history（事件码 + 开机秒数）。 */
 enum {
@@ -117,16 +119,22 @@ enum {
     CAN_OTHER_ERR, CAN_RECOVERED, CAN_INVALID, CAN_ABORTED, CAN_COUNTERS
 };
 enum { TX_OK, TX_FAILED, TX_LISTEN, TX_FULL, TX_EXPIRED, TX_ABORTED };
+enum { CAN_STATS_DEPTH = 32 };
+typedef struct {
+    uint16_t ticket;
+    uint8_t data[4 * CAN_COUNTERS];
+} CanSnapshot;
 typedef struct {
     CanEntry tx[CAN_DEPTH], rx[CAN_DEPTH];
+    CanSnapshot snapshots[CAN_STATS_DEPTH];
     CanResult results[CAN_DEPTH];
 } CanStorage;
 _Static_assert(sizeof(CanStorage) <= sizeof(Block) * DOWN, "CAN storage exceeds shared RAM");
 typedef struct {
-    OutputCursor tx, rx, results;
-    uint16_t active, stats_id;
-    uint8_t stats[4 * CAN_COUNTERS], wire[18 + 4 * CAN_COUNTERS], n, off;
-    bool prefer_rx;
+    OutputCursor tx, rx, results, stats;
+    uint16_t active;
+    uint8_t wire[18 + 4 * CAN_COUNTERS], n, off;
+    bool prefer_rx, defer_stats;
 } CanQueues;
 /**
  * @brief 单个输入端口（UART1/USB）的管理帧/透明流共用解析缓存。
@@ -155,6 +163,15 @@ typedef struct {
     bool bound, locked;
     uint32_t crc;
 } Settings;
+
+enum { CHANGE_PAIR = 1, CHANGE_ENC = 2 };
+enum { PREPARED = 1, DECIDED, ACCEPTED, COMMITTED, ABORTED, STANDBY };
+typedef struct {
+    Settings before, next;
+    uint32_t id;
+    uint8_t kind, phase, leader, reserved;
+    uint32_t crc;
+} ChangeRecord;
 /**
  * @brief 持久化运行统计。
  *
@@ -174,7 +191,7 @@ typedef struct {
  * 握手使用 P-256 ECDH，并把双方地址、随机挑战按发起方/响应方固定顺序
  * 摘要：输入后追加 1 得到 16 字节 LMK，追加 2 得到 32 字节证明哈希。
  * 广播阶段收集最多 4 个候选；进入试连后先配置临时单播密钥，只有正常
- * 业务代号的收发同步成功后才把绑定写入 NVS，超时则用 previous/old_enc
+ * 业务代号的收发同步成功后才把绑定写入 NVS，试连超时则用 previous
  * 恢复原配置。stage 取 0 或 INVITE～TRIAL_OK 的配对阶段值。
  */
 typedef struct {
@@ -196,8 +213,7 @@ typedef struct {
     bool seeking;        /**< 本端主动广播发现（按键或 PAIR 发起）。 */
     bool initiator;      /**< 本端是握手发起方（影响摘要顺序和试连应答角色）。 */
     bool trial;          /**< 已用临时密钥配置单播对端，尚未完成绑定。 */
-    bool provisional;    /**< g.nv 中是试连临时绑定，flash 仍是旧记录。 */
-    bool old_enc;        /**< 试连前的 running_enc，回滚时恢复。 */
+    bool provisional;    /**< 试连尚未完成，落盘与回滚由 ChangeRecord 跟踪。 */
 } Pairing;
 /**
  * @brief 链路测试（测距/吞吐）统计状态。
@@ -223,6 +239,13 @@ typedef struct {
     const C3Hal *h; /**< 平台回调表。 */
     Settings nv;    /**< 当前生效的配置、绑定和口令记录。 */
     Stats stats;    /**< 运行统计与事件历史。 */
+    uint32_t event_second, event_mask;
+    ChangeRecord change;
+    uint32_t change_start, change_at, radio_retry;
+    uint32_t rollback_at;
+    uint8_t rollback_phase;
+    bool change_send, change_ready, change_reply, remote_v6, radio_fault;
+    uint8_t active_rate;
     /**
      * 时间与显示状态：当前时间、启动时间、统计保存时间、速率计算时间、
      * 事件闪烁起点、累计流量字节、上次 LED 刷新、最近业务活动、彩虹相位、
@@ -282,7 +305,7 @@ typedef struct {
      * 管理应答组装缓冲区（含 7 位编码膨胀）、待发远端配置请求
      * （操作码+52 字节）、待发远端配置应答（操作码+结果码+快照）。
      */
-    uint8_t answer[640], req[CFG + 1], reply[SNAP + 2];
+    uint8_t answer[640], req[CFG + 5], reply[SNAP + 2];
     /** 应答总字节数、已写出字节数、待发应答长度、待发请求长度、请求编号。 */
     uint16_t answer_n, offset, reply_n, req_n, req_id;
     uint8_t answer_port; /**< 管理应答写回的有线端口。 */
@@ -362,6 +385,15 @@ void clear_stats(void);
 void disconnect_peer(void);
 /** @brief 使用当前绑定/密钥/加密/档位重新配置 ESP-NOW 对端。 */
 void configure_radio(void);
+bool change_pending(void);
+bool change_stage(const Settings *before, const Settings *next, unsigned kind, bool leader, uint32_t id);
+void change_restore(void);
+bool change_tick(void);
+void change_receive(const uint8_t *mac, const uint8_t *data, unsigned n);
+bool change_reset(void);
+void change_cancel(void);
+void change_response(unsigned code);
+void pair_finish(bool success);
 /** @brief 启动射频和广播接收；返回 false 时本地业务仍可使用。 */
 bool wake_radio(void);
 /** @brief 开始一次新的配对发现或重新发现。 */

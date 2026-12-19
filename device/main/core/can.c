@@ -91,6 +91,23 @@ static void snapshot(uint8_t *out)
         wr32(out + i * 4, g.can_counts[i]);
 }
 
+// Capture at request time, even if USB is stalled. This ring shares the memory
+// reserved for byte-stream mode; exhausting it cannot displace any CAN data.
+static void queue_stats(uint16_t ticket, const uint8_t *remote)
+{
+    OutputCursor *q = &g.cq.stats;
+    if (q->used == CAN_STATS_DEPTH) {
+        lost(1, OVERFLOW);
+        return;
+    }
+    CanSnapshot *s = &g.can.snapshots[(q->out + q->used++) % CAN_STATS_DEPTH];
+    s->ticket = ticket;
+    if (remote)
+        memcpy(s->data, remote, sizeof s->data);
+    else
+        snapshot(s->data);
+}
+
 void can_usb(uint8_t kind, uint16_t ticket, const uint8_t *body, unsigned n)
 {
     if (c3_paused() || !(cfg_now.mode == 6 || (cfg_now.mode == 4 && cfg_now.usb_end)))
@@ -101,10 +118,12 @@ void can_usb(uint8_t kind, uint16_t ticket, const uint8_t *body, unsigned n)
         if (!ticket || n)
             return;
         if (local()) {
-            g.cq.stats_id = ticket;
-            snapshot(g.cq.stats);
-        } else if (g.linked && g.synced && g.compatible && g.count < UP - 1) {
-            enqueue_air(C3_USB, CAN_STATS, data, 2);
+            queue_stats(ticket, NULL);
+        } else if (g.linked && g.synced && g.compatible) {
+            if (g.count < UP - 1)
+                enqueue_air(C3_USB, CAN_STATS, data, 2);
+            else
+                lost(1, OVERFLOW);
         }
         return;
     }
@@ -132,20 +151,20 @@ bool can_remote(uint8_t kind, const uint8_t *body, unsigned n)
     if (cfg_now.usb_end) {
         if (kind == CAN_RESULT && n == 3 && body[2] <= TX_ABORTED)
             result(ticket, body[2]);
-        else if (kind == CAN_STATS && n == 2 + sizeof g.cq.stats) {
-            g.cq.stats_id = ticket;
-            memcpy(g.cq.stats, body + 2, sizeof g.cq.stats);
-        } else
+        else if (kind == CAN_STATS && n == 2 + 4 * CAN_COUNTERS)
+            queue_stats(ticket, body + 2);
+        else
             return false;
     } else if (kind == CAN_TRACK && valid_can(body + 2, n - 2)) {
         return can_enqueue(C3_CAN, body + 2, n - 2, ticket);
     } else if (kind == CAN_STATS && n == 2) {
         if (g.count < UP - 1) {
-            uint8_t data[2 + sizeof g.cq.stats];
+            uint8_t data[2 + 4 * CAN_COUNTERS];
             wr16(data, ticket);
             snapshot(data + 2);
             enqueue_air(C3_CAN, CAN_STATS, data, sizeof data);
-        }
+        } else
+            lost(1, OVERFLOW);
     } else
         return false;
     return true;
@@ -173,12 +192,17 @@ static void sent(unsigned n)
 // USB has accepted its first byte. Once started, a frame is never interleaved.
 static bool stage(CanQueues *q)
 {
-    if (q->stats_id) {
-        q->n = frame(q->wire, CAN_STATS, q->stats_id, q->stats, sizeof q->stats);
-        q->stats_id = 0;
+    CanEntry *e = next_entry(&q->rx, g.can.rx);
+    // Give data and receipts every other slot even during continuous polling.
+    if (q->stats.used && (!q->defer_stats || (!e && !q->results.used))) {
+        CanSnapshot *s = &g.can.snapshots[q->stats.out];
+        q->n = frame(q->wire, CAN_STATS, s->ticket, s->data, sizeof s->data);
+        q->stats.out = (q->stats.out + 1) % CAN_STATS_DEPTH;
+        --q->stats.used;
+        q->defer_stats = true;
         return true;
     }
-    CanEntry *e = next_entry(&q->rx, g.can.rx);
+    q->defer_stats = false;
     if (q->results.used && (!e || !q->prefer_rx)) {
         CanResult r = g.can.results[q->results.out];
         q->n = frame(q->wire, CAN_RESULT, r.ticket, &r.result, 1);

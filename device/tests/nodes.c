@@ -6,8 +6,8 @@
 typedef struct {
     Node node;
     unsigned n, port, count;
-    uint8_t data[65536], nv[2][256], air[C3_MTU];
-    unsigned nv_len[2], size;
+    uint8_t data[65536], nv[3][384], air[C3_MTU];
+    unsigned nv_len[3], size;
     uint8_t rgb[3];
     C3Can can;
     bool tx_pending, tx_fail;
@@ -19,6 +19,9 @@ static Sim bank[3];
 static unsigned current, online = 2, drop_kind, blackhole;
 static uint32_t now;
 static bool disconnected, uart_blocked;
+static int fail_config = -1, fail_guard = -1, cut_at_write = -1;
+static bool fail_radio, fail_power, force_balanced, drop_decision, drop_accepted;
+static unsigned applied_rate[3];
 #define me bank[current]
 #define A bank[0]
 #define B bank[1]
@@ -37,9 +40,17 @@ static bool load(unsigned k, void *p, size_t n)
 }
 static bool save(unsigned k, const void *p, size_t n)
 {
-    assert(n < 256);
+    assert(k < 3 && n <= sizeof me.nv[0]);
+    if ((k == 0 && fail_config == (int)current) || (k == 2 && fail_guard == (int)current)) {
+        fail_config = fail_guard = -1;
+        return false;
+    }
     memcpy(me.nv[k], p, n);
     me.nv_len[k] = n;
+    if (k == 0 && cut_at_write == (int)current) {
+        disconnected = true;
+        cut_at_write = -1;
+    }
     return true;
 }
 static bool apply(const C3Config *c)
@@ -49,6 +60,10 @@ static bool apply(const C3Config *c)
 static bool radio_power(bool enabled)
 {
     assert(enabled != me.powered);
+    if (enabled && !current && fail_power) {
+        fail_power = false;
+        return false;
+    }
     me.powered = enabled;
     me.starts += enabled;
     me.bound = false;
@@ -57,6 +72,11 @@ static bool radio_power(bool enabled)
 static bool radio(const uint8_t *p, const uint8_t *l, bool e, unsigned r)
 {
     assert(me.powered);
+    if (!current && fail_radio) {
+        fail_radio = false;
+        return false;
+    }
+    applied_rate[current] = !current && force_balanced ? 2 : r;
     me.bound = p != NULL;
     me.enc = e;
     if (p)
@@ -130,8 +150,12 @@ static bool secret(const uint8_t p[65], uint8_t s[32])
     memcpy(s, p, 32);
     return true;
 }
+static unsigned actual_rate(void)
+{
+    return applied_rate[current];
+}
 static const C3Hal hal = {load,  save,  apply, radio,   send_air, wire, bus,
-                          flush, color, rng,   restart, digest,   pub,  secret, radio_power};
+                          flush, color, rng,   restart, digest,   pub,  secret, radio_power, actual_rate};
 static void boot(unsigned i)
 {
     pick(i);
@@ -159,6 +183,9 @@ static void run(unsigned ms)
             uint8_t mac[6];
             memcpy(mac, g.mac, 6);
             bool drop = disconnected || drop_kind == me.air[3] || blackhole == me.air[3];
+            if (me.air[3] == CHANGE && me.size == HEAD + 28)
+                drop |= (drop_decision && me.air[HEAD + 7] == DECIDED) ||
+                        (drop_accepted && me.air[HEAD + 7] == ACCEPTED);
             if (drop_kind == me.air[3])
                 drop_kind = 0;
             c3_sent(!disconnected, now);

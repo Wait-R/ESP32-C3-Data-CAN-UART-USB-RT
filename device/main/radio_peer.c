@@ -9,6 +9,12 @@
 static esp_now_peer_info_t remote;
 /** @brief 是否已经注册单播对端。 */
 static bool bound;
+static unsigned actual;
+
+unsigned radio_actual_rate(void)
+{
+    return bound ? actual : 0;
+}
 
 /**
  * @brief 设置指定对端的 ESP-NOW 速率档位。
@@ -35,6 +41,7 @@ const uint8_t *radio_peer_address(void)
 
 void radio_peer_reset(void)
 {
+    actual = 0;
     bound = false;
     memset(&remote, 0, sizeof remote);
 }
@@ -99,7 +106,10 @@ bool radio_configure(const uint8_t *peer, const uint8_t *lmk, bool enc, unsigned
         return false;
     bool installed = same ? (!change || esp_now_mod_peer(&next) == ESP_OK)
                           : esp_now_add_peer(&next) == ESP_OK;
-    if (!installed || (!radio_set_rate(peer, rate) && !radio_set_rate(peer, 2)) ||
+    unsigned selected = rate;
+    if (installed && !radio_set_rate(peer, rate))
+        selected = radio_set_rate(peer, 2) ? 2 : 0;
+    if (!installed || !selected ||
         (bound && !same && esp_now_del_peer(remote.peer_addr) != ESP_OK)) {
         if (installed && !same)
             esp_now_del_peer(peer);
@@ -111,6 +121,7 @@ bool radio_configure(const uint8_t *peer, const uint8_t *lmk, bool enc, unsigned
         return false;
     }
     remote = next;
+    actual = selected;
     bound = true;
     return true;
 }

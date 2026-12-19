@@ -26,13 +26,15 @@ enum {
     UART_DATA,
     TWAI_CLK_SRC_APB,
     TWAI_ERROR_BUS_OFF,
+    TWAI_ERROR_ACTIVE = 0,
     ESP_OK = 0,
     ESP_ERR_NO_MEM = 1,
+    ESP_ERR_INVALID_STATE = 2,
     pdFALSE = 0,
     pdTRUE = 1
 };
 #define ESP_ERROR_CHECK(x) assert((x) == 0)
-typedef int QueueHandle_t, BaseType_t, uart_parity_t;
+typedef int QueueHandle_t, BaseType_t, uart_parity_t, esp_err_t;
 typedef void *twai_node_handle_t;
 typedef struct {
     int rx_buffer_size, tx_buffer_size;
@@ -66,6 +68,9 @@ typedef struct {
     int state;
 } twai_node_status_t;
 typedef struct {
+    int old_sta, new_sta;
+} twai_state_change_event_data_t;
+typedef struct {
     unsigned brp, tseg_1, tseg_2, sjw;
 } twai_timing_advanced_config_t;
 typedef struct {
@@ -85,8 +90,12 @@ typedef struct {
     bool (*on_rx_done)(void *, const twai_rx_done_event_data_t *, void *);
     bool (*on_tx_done)(void *, const twai_tx_done_event_data_t *, void *);
     bool (*on_error)(void *, const twai_error_event_data_t *, void *);
+    bool (*on_state_change)(void *, const twai_state_change_event_data_t *, void *);
 } twai_event_callbacks_t;
 static unsigned attempts, fail_once, nevents, received, tx_calls, usb_n;
+static unsigned recover_calls;
+static bool fail_recovery, resume_on_delete;
+static int hw_state;
 static twai_timing_advanced_config_t bt;
 static twai_onchip_node_config_t node_config;
 static twai_event_callbacks_t cbs;
@@ -102,14 +111,44 @@ static int twai_new_node_onchip(const twai_onchip_node_config_t *c, void **out)
         return 1;
     }
     *out = &node_config;
+    hw_state = TWAI_ERROR_ACTIVE;
     node_config = *c;
     return ESP_OK;
 }
 static int twai_node_transmit(void *handle, const twai_frame_t *t, int timeout)
 {
     assert(handle == &node_config && timeout == 0 && !pending);
+    if (hw_state == TWAI_ERROR_BUS_OFF)
+        return 1;
     pending = t;
     tx_calls++;
+    return ESP_OK;
+}
+static int twai_node_recover(void *handle)
+{
+    assert(handle == &node_config && hw_state == TWAI_ERROR_BUS_OFF);
+    ++recover_calls;
+    return fail_recovery ? 1 : ESP_OK;
+}
+static void change_state(int target);
+static int twai_node_disable(void *handle)
+{
+    assert(handle == &node_config);
+    if (hw_state == TWAI_ERROR_BUS_OFF)
+        return ESP_ERR_INVALID_STATE;
+    hw_state = TWAI_ERROR_BUS_OFF;
+    return ESP_OK;
+}
+static int twai_node_delete(void *handle)
+{
+    assert(handle == &node_config);
+    if (resume_on_delete) {
+        resume_on_delete = false;
+        change_state(TWAI_ERROR_ACTIVE);
+    }
+    if (hw_state != TWAI_ERROR_BUS_OFF)
+        return ESP_ERR_INVALID_STATE;
+    pending = NULL;
     return ESP_OK;
 }
 static int twai_node_receive_from_isr(void *handle, twai_frame_t *m)
@@ -159,13 +198,10 @@ static uint32_t clock_ms(void) { return now; }
 #define gpio_reset_pin(h) 0
 #define gpio_set_level(h, v) 0
 #define gpio_set_direction(h, d) 0
-#define twai_node_disable(h) ((void)0)
-#define twai_node_delete(h) (pending = NULL, 0)
 #define twai_node_reconfig_timing(h, b, c) (bt = *(b), 0)
 #define twai_node_register_event_callbacks(h, c, ctx) (cbs = *(c), 0)
 #define twai_node_enable(h) 0
-#define twai_node_get_info(h, s, d) ((s)->state = 0, 0)
-#define twai_node_recover(h) 0
+#define twai_node_get_info(h, s, d) ((s)->state = hw_state, 0)
 #define usb_serial_jtag_driver_install(c) ((void)(c), 0)
 #define usb_serial_jtag_driver_uninstall() 0
 #define usb_serial_jtag_wait_tx_done(t) 0
@@ -215,6 +251,227 @@ static void usb_in(unsigned id)
     uint8_t b[14] = {0, 8, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7};
     wr32(b + 2, id);
     usb_n = frame(usb_buf, CAN_FRAME, 0, b, 14);
+}
+static void ticket_in(unsigned id, uint16_t ticket)
+{
+    usb_in(id);
+    wr16(usb_buf + 10, ticket);
+    wr32(usb_buf + 28, checksum(usb_buf + 8, 20));
+}
+
+static void change_state(int target)
+{
+    twai_state_change_event_data_t event = {.old_sta = hw_state, .new_sta = target};
+    hw_state = target;
+    assert(cbs.on_state_change);
+    cbs.on_state_change(wired_bus, &event, NULL);
+    if (target == TWAI_ERROR_ACTIVE)
+        pending = NULL; // IDF releases the previous TX slot when recovery completes
+}
+
+static void recovery_test(void)
+{
+    A.n = 0;
+    clear_stats();
+    cfg_now.reliable = 1;
+    last_status = now;
+    ticket_in(0x123, 51);
+    tick_hw(1);
+    assert(pending);
+    change_state(TWAI_ERROR_BUS_OFF);
+    tick_hw(249);
+    assert(recover_calls == 1 && recovering && !A.n);
+    tick_hw(8);
+    change_state(TWAI_ERROR_ACTIVE);
+    tick_hw(1);
+    assert(g.can_counts[CAN_ABORTED] == 1 && !recovering && !transmitting);
+    assert(A.n == 19 && rd16(A.data + 10) == 51 && A.data[14] == TX_ABORTED);
+
+    // Controller recovered at t+259, then entered bus-off again at t+323.
+    // The t+250 and t+500 status reads both see bus-off.
+    for (unsigned i = 0; i < 32; ++i) {
+        usb_in(0x123);
+        tick_hw(1);
+        cbs.on_error(wired_bus, &(twai_error_event_data_t){.err_flags = {.bit_err = true}}, NULL);
+        complete_tx(false);
+        tick_hw(1);
+    }
+    change_state(TWAI_ERROR_BUS_OFF);
+    usb_in(0x124);
+    tick_hw(177);
+    assert(recover_calls == 2 && recovering && g.cq.tx.used == 1);
+    assert(g.can_counts[CAN_BUS_OFF] == 2 && g.can_counts[CAN_RECOVERED] == 1);
+    tick_hw(500);
+    assert(recover_calls == 2 && !pending);
+    change_state(TWAI_ERROR_ACTIVE);
+    tick_hw(1);
+    assert(pending && pending->header.id == 0x124);
+    complete_tx(true);
+    tick_hw(1);
+    assert(g.can_counts[CAN_RECOVERED] == 2 && g.can_counts[CAN_OK] == 1);
+
+    // A failed API call must retry. Two transitions between core polls
+    // must count independently and a real TX outcome supersedes an abort.
+    A.n = 0;
+    last_status = now;
+    ticket_in(0x125, 52);
+    tick_hw(1);
+    change_state(TWAI_ERROR_BUS_OFF);
+    complete_tx(false);
+    fail_recovery = true;
+    tick_hw(249);
+    assert(recover_calls == 3 && !recovering && g.can_counts[CAN_BUS_OFF] == 3);
+    fail_recovery = false;
+    tick_hw(250);
+    assert(recover_calls == 4 && recovering && g.can_counts[CAN_BUS_OFF] == 3);
+    change_state(TWAI_ERROR_ACTIVE);
+    change_state(TWAI_ERROR_BUS_OFF);
+    tick_hw(250);
+    assert(recover_calls == 5 && recovering && g.can_counts[CAN_BUS_OFF] == 4);
+    change_state(TWAI_ERROR_ACTIVE);
+    tick_hw(1);
+    assert(!recovering && g.can_counts[CAN_RECOVERED] == 4 && g.can_counts[CAN_ABORTED] == 1);
+    assert(A.n == 19 && rd16(A.data + 10) == 52 && A.data[14] == TX_FAILED);
+    puts("PASS rapid bus-off recurrence, failed recovery retry, TX retirement and queued send after recovery");
+}
+
+static void recovery_stop_test(void)
+{
+    A.n = 0;
+    clear_stats();
+    recover_calls = 0;
+    last_status = now;
+    hw_state = TWAI_ERROR_BUS_OFF; // Initial state sampled by enable(), no ISR.
+    tick_hw(250);
+    assert(recover_calls == 1 && recovering && g.can_counts[CAN_BUS_OFF] == 1);
+    change_state(TWAI_ERROR_BUS_OFF); // Duplicate notification for this outage.
+    change_state(TWAI_ERROR_ACTIVE);
+    tick_hw(1);
+    assert(!recovering && g.can_counts[CAN_BUS_OFF] == 1 && g.can_counts[CAN_RECOVERED] == 1);
+
+    ticket_in(0x126, 53);
+    tick_hw(1);
+    assert(pending);
+    change_state(TWAI_ERROR_BUS_OFF);
+    tick_hw(248);
+    assert(recover_calls == 2 && recovering);
+    resume_on_delete = true; // Recovered between disable() and delete().
+    purge(false);
+    assert(!wired_bus && !pending && !recovering && !resume_on_delete);
+    assert(g.can_counts[CAN_RECOVERED] == 2 && g.can_counts[CAN_ABORTED] == 1);
+    tick_hw(1);
+    assert(wired_bus);
+    ticket_in(0x127, 54);
+    tick_hw(10);
+    assert(!A.n && pending && pending->header.id == 0x127);
+    complete_tx(true);
+    tick_hw(1);
+    assert(A.n == 19 && rd16(A.data + 10) == 54 && A.data[14] == TX_OK);
+    puts("PASS initial bus-off and recovery racing a route change, no stale TX outcome");
+}
+
+static void event_test(void)
+{
+    clear_stats();
+    c3_can_fault(C3_CAN_BUS_OFF, 1, now);
+    for (int i = 0; i < 32; ++i) {
+        c3_can_fault(C3_CAN_TX_ERROR, 1, now);
+        c3_can_fault(C3_CAN_BIT_ERROR, 1, now);
+    }
+    const uint8_t *h = g.stats.history;
+    assert(h[0] == 20 && h[5] == 25 && h[10] == 22 && h[15] == 0);
+    assert(g.can_counts[CAN_FAILED] == 32 && g.can_counts[CAN_BIT_ERR] == 32);
+    assert(g.stats.errors == 33 && g.stats.drops == 32);
+    g.dirty = false; // A save finished in the middle of the same second.
+    c3_can_fault(C3_CAN_BIT_ERROR, 1, now);
+    assert(g.dirty && g.stats.errors == 34 && h[5] == 25);
+    now += 1000;
+    c3_can_fault(C3_CAN_BIT_ERROR, 1, now);
+    assert(h[0] == 20 && h[5] == 20 && rd32(h + 1) == rd32(h + 6) + 1);
+    clear_stats();
+    c3_can_fault(C3_CAN_BIT_ERROR, 1, now);
+    assert(h[0] == 20 && h[5] == 0);
+    puts("PASS interleaved CAN events deduplicate per second, counters retain every failure");
+}
+
+static void stats_queue_test(void)
+{
+    enum { SIZE = 18 + 4 * CAN_COUNTERS };
+    clear_stats();
+    A.n = 0;
+    usb_n = frame(usb_buf, CAN_STATS, 101, NULL, 0);
+    usb_n += frame(usb_buf + usb_n, CAN_STATS, 102, NULL, 0);
+    tick_hw(1);
+    assert(A.n == 2 * SIZE && rd16(A.data + 10) == 101 && rd16(A.data + SIZE + 10) == 102);
+
+    // Full FIFO under backpressure: bound telemetry, preserve data and tickets.
+    A.n = 0;
+    usb_limit = 0;
+    ticket_in(0x123, 99);
+    tick_hw(1);
+    complete_tx(true);
+    rx_in(0x124);
+    assert((CAN_STATS_DEPTH + 1) * 18 <= sizeof usb_buf);
+    for (unsigned i = 0; i <= CAN_STATS_DEPTH; ++i)
+        usb_n += frame(usb_buf + usb_n, CAN_STATS, 201 + i, NULL, 0);
+    tick_hw(1);
+    assert(!A.n && g.stats.drops == 1 && g.stats.history[0] == OVERFLOW);
+    usb_limit = 3;
+    tick_hw(1000);
+    assert(A.n == SIZE * CAN_STATS_DEPTH + 32 + 19);
+    unsigned stats = 0, receipts = 0, frames = 0;
+    for (unsigned pos = 0; pos < A.n;) {
+        const uint8_t *p = A.data + pos;
+        unsigned len = 18 + rd16(p + 12);
+        assert(pos + len <= A.n && rd32(p + len - 4) == checksum(p + 8, len - 12));
+        if (p[9] == CAN_STATS) {
+            assert(len == SIZE && rd16(p + 10) == 201 + stats++);
+            // Snapshot captured before the main loop consumed the TX ISR.
+            assert(rd32(p + 14 + CAN_OK * 4) == 0);
+        } else if (p[9] == CAN_RESULT) {
+            assert(stats <= 2 && rd16(p + 10) == 99 && p[14] == TX_OK);
+            ++receipts;
+        } else {
+            assert(stats <= 2 && p[9] == CAN_FRAME && rd32(p + 16) == 0x124);
+            ++frames;
+        }
+        pos += len;
+    }
+    assert(stats == CAN_STATS_DEPTH && frames == 1 && receipts == 1 && g.can_counts[CAN_OK] == 1);
+
+    A.n = 0;
+    usb_limit = 1024;
+    cfg_now.mode = 4;
+    cfg_now.usb_end = 1;
+    uint8_t reply[2 + 4 * CAN_COUNTERS] = {0};
+    for (unsigned i = 0; i < 3; ++i) {
+        wr16(reply, 301 + i);
+        wr32(reply + 2, 5000 + i);
+        assert(can_remote(CAN_STATS, reply, sizeof reply));
+    }
+    memset(reply, 0, sizeof reply);
+    can_tick();
+    assert(A.n == 3 * SIZE);
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(rd16(A.data + SIZE * i + 10) == 301 + i);
+        assert(rd32(A.data + SIZE * i + 14) == 5000 + i);
+    }
+    // A configuration transition clears both the active partial reply and FIFO.
+    A.n = 0;
+    usb_limit = 3;
+    wr16(reply, 304);
+    assert(can_remote(CAN_STATS, reply, sizeof reply));
+    wr16(reply, 305);
+    assert(can_remote(CAN_STATS, reply, sizeof reply));
+    can_tick();
+    assert(A.n == 3 && g.cq.off == 3 && g.cq.stats.used == 1);
+    can_purge();
+    usb_limit = 1024;
+    can_tick();
+    assert(A.n == 3 && !g.cq.off && !g.cq.stats.used);
+    cfg_now.mode = 6;
+    cfg_now.usb_end = 0;
+    puts("PASS M06 and M04 stats FIFO, bounded overflow, partial USB writes, data and receipt fairness");
 }
 int main(void)
 {
@@ -360,9 +617,7 @@ int main(void)
     clear_stats();
     for (unsigned i = 0; i < 2; ++i) {
         A.n = 0;
-        usb_in(0x123);
-        wr16(usb_buf + 10, 44 + i);
-        wr32(usb_buf + 28, checksum(usb_buf + 8, 20));
+        ticket_in(0x123, 44 + i);
         tick_hw(10);
         assert(pending && !A.n);
         if (i)
@@ -380,5 +635,9 @@ int main(void)
     assert(rd32(A.data + 14 + CAN_ACK_ERR * 4) == 1 && rd32(A.data + 14 + CAN_FAILED * 4) == 1);
     assert(g.tx == 28 && g.rx == 28);
     puts("PASS M06 no early receipt, successful/failed ISR results, counters, no telemetry in payload totals");
+    recovery_test();
+    recovery_stop_test();
+    event_test();
+    stats_queue_test();
     return 0;
 }

@@ -56,19 +56,25 @@ uint32_t checksum(const void *buf, size_t n)
  * @brief 写入一条事件历史。
  *
  * 历史区由 8 条 5 字节记录组成：事件码 + 小端开机秒数，新记录放在最前，
- * 旧记录依次后移并丢弃最旧一条。若事件码和按秒取的运行时间都与最新
- * 记录相同则不重复写入；任何实际写入都会把统计标记为待保存。
+ * 同一次启动的同一秒按事件码去重，交错出现的其他事件不影响去重。
+ * 丢弃与错误计数始终独立累加。
  */
 void event(unsigned ev)
 {
     uint8_t *a = g.stats.history;
     uint32_t seconds = age(g.boot) / 1000;
-    if (a[0] == ev && rd32(a + 1) == seconds)
+    if (seconds != g.event_second) {
+        g.event_second = seconds;
+        g.event_mask = 0;
+    }
+    uint32_t bit = ev < 32 ? UINT32_C(1) << ev : 0;
+    g.dirty = true;
+    if (g.event_mask & bit)
         return;
+    g.event_mask |= bit;
     memmove(a + 5, a, 35);
     a[0] = ev;
     wr32(a + 1, seconds);
-    g.dirty = true;
 }
 
 /**
@@ -143,6 +149,7 @@ static void save_stats(void)
  */
 void clear_stats(void)
 {
+    g.event_mask = 0;
     memset(g.can_counts, 0, sizeof g.can_counts);
     memset(&g.stats, 0, sizeof g.stats);
     g.stats.peak = g.temp;
@@ -232,7 +239,8 @@ void purge(bool rotate)
  */
 bool c3_paused(void)
 {
-    return g.host || g.guest || g.hot || g.delayed || g.reboot || g.fault ||
+    return g.host || g.guest || g.hot || g.delayed || g.reboot || g.fault || change_pending() ||
+           (!g.standalone && g.radio_fault) ||
            (!local() && (g.remote_hot || g.pair.trial));
 }
 
@@ -253,7 +261,7 @@ bool wake_radio(void)
  * @brief 按当前绑定、密钥、加密和档位配置 ESP-NOW。
  *
  * peer 只在已绑定时传入，否则解除单播对端；加密使用 running_enc（试连
- * 期间可能与配置中的 enc 不同）。失败置 fault 并记录 IO_ERROR。
+ * 期间可能与配置中的 enc 不同）。无线故障独立于有线故障。
  */
 void configure_radio(void)
 {
@@ -261,8 +269,13 @@ void configure_radio(void)
     if (g.standalone || !g.radio_on)
         return;
     if (!g.h->radio(g.nv.bound ? g.nv.peer : NULL, g.nv.lmk, g.running_enc, g.rate)) {
-        g.fault = true;
+        g.radio_fault = true;
+        g.active_rate = 0;
+        g.radio_retry = g.now + 500;
         event(IO_ERROR);
+    } else {
+        g.radio_fault = false;
+        g.active_rate = !g.nv.bound ? 0 : g.h->actual_rate ? g.h->actual_rate() : g.rate;
     }
 }
 
@@ -282,6 +295,7 @@ void apply_hw(void)
     bool was_standalone = g.standalone;
     g.standalone = cfg_now.mode == 5 || cfg_now.mode == 6;
     if (g.standalone) {
+        g.radio_fault = false;
         if (!was_standalone) {
             // Allow several host=0 heartbeats to release a previously managed peer.
             g.radio_sleep_at = g.now + (g.linked ? 450 : 0);
@@ -289,7 +303,8 @@ void apply_hw(void)
                 memset(&g.pair, 0, sizeof g.pair);
         }
     } else if (!wake_radio()) {
-        g.fault = true;
+        g.radio_fault = true;
+        g.radio_retry = g.now + 500;
     } else if (!g.pair.trial && !g.pair.provisional) {
         configure_radio();
     }
@@ -303,7 +318,7 @@ void apply_hw(void)
  */
 void factory(void)
 {
-    if (!persist(&defaults))
+    if (!change_reset() || !persist(&defaults))
         return;
     clear_stats();
     purge(true);
@@ -339,6 +354,7 @@ void c3_init(const C3Hal *hal, const uint8_t mac[6], uint32_t now)
         g.stats.peak = INT16_MIN;
     }
     g.last_heart = g.blink = g.last_data = now - 2000;
+    change_restore();
     apply_hw();
 }
 
@@ -468,7 +484,7 @@ static void light(void)
     unsigned x = (g.now / 4) % 480, pulse = 15 + (x < 240 ? x : 480 - x);
     unsigned flash = (g.now / 120) % 2 ? 255 : 0;
     unsigned r = 0, b = 0, v = 0, l = cfg_now.led;
-    if (g.fault || g.key >= 10000) {
+    if (g.fault || g.radio_fault || g.key >= 10000) {
         r = 255;
         v = b = flash;
     } else if (g.key >= 5000 || g.hot) {

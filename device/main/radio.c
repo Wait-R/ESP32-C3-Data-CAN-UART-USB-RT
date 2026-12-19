@@ -46,7 +46,7 @@ _Static_assert(C3_MTU <= ESP_NOW_MAX_DATA_LEN_V2, "Radio requires ESP-NOW v2");
  *
  * 只校验基本长度/广播类型并复制帧，不进入核心状态机。广播标志以接收
  * 地址是否为全 FF 判断，并要求它与无线类型字节 data[3] 的高位一致：
- * 类型 >= 0x80（发现和配对）必须广播，普通消息必须单播。队列满时丢弃
+ * 类型 >= 0x80（发现、配对和变更确认）必须广播，普通消息必须单播。队列满时丢弃
  * 新帧并累加 overflows，由主任务转成错误上报。
  */
 static void received(const esp_now_recv_info_t *info, const uint8_t *data, int size)

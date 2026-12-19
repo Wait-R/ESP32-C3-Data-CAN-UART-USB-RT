@@ -6,7 +6,7 @@
  * 不携带配置口令；双方通过 P-256 ECDH 共享秘密和有序的 MAC/随机挑战
  * 摘要派生 ESP-NOW 单播密钥与确认值。握手完成后只在 RAM 中暂存新绑定并
  * 用临时密钥试连，双方在正常业务代次上完成双向同步后才把绑定写入 NVS；
- * 30 秒内未完成则恢复试连前的设置。TRIAL/TRIAL_OK 为单播帧，用于最后的
+ * 确认前超时恢复旧设置，已有决定由 change.c 继续同步。TRIAL/TRIAL_OK 用于
  * 试连确认和重复确认。
  */
 #include "internal.h"
@@ -44,7 +44,7 @@ static bool derive(const uint8_t *pub)
  * @brief 安装临时绑定并启动加密试连。
  *
  * 只改内存中的 g.nv：置 bound、复制对端 MAC 和 LMK，并强制新链路启用
- * 加密（即使配置原先关闭）。保存 previous 和 old_enc 供超时回滚，置
+ * 加密（即使配置原先关闭）。保存 previous 供超时回滚，置
  * provisional=true 和 30 秒提交期限；清空链路状态、seen、试连标志，更新
  * 本端代次并清队列。保留已经装好的试连密钥和远距离速率直到同步成功。
  */
@@ -57,7 +57,6 @@ static void bind_peer(void)
     memcpy(next.peer, g.pair.peer, 6);
     memcpy(next.lmk, g.pair.lmk, 16);
     g.pair.previous = g.nv;
-    g.pair.old_enc = g.running_enc;
     g.pair.provisional = true;
     g.nv = next;
     g.linked = false;
@@ -83,7 +82,7 @@ void disconnect_peer(void)
     next.bound = false;
     memset(next.peer, 0, 6);
     memset(next.lmk, 0, 16);
-    if (!persist(&next))
+    if (!change_reset() || !persist(&next))
         return;
     memset(&g.pair, 0, sizeof g.pair);
     g.linked = g.guest = g.remote_hot = false;
@@ -102,6 +101,8 @@ void disconnect_peer(void)
  */
 bool pair_start(void)
 {
+    if (change_pending())
+        return false;
     if (g.pair.seeking || g.pair.stage)
         return true;
     if (!wake_radio())
@@ -241,14 +242,18 @@ void pair_rx(const uint8_t *mac, unsigned k, const uint8_t *p, unsigned n)
     } else if (k == COMMIT && (a->stage == PROOF || a->stage == ACCEPT) && n == 24 &&
                !memcmp(p + 14, a->proof + 10, 10)) {
         // Keep the old NVS record until the encrypted link works in both directions.
-        if (!a->trial && !g.h->radio(a->peer, a->lmk, true, 3))
-            return;
+        if (!a->trial) {
+            if (!g.h->radio(a->peer, a->lmk, true, 3))
+                return;
+            g.active_rate = g.h->actual_rate ? g.h->actual_rate() : 3;
+        }
         a->trial = true;
         a->stage = ACCEPT;
         a->last = g.now - 500;
     } else if (k == ACCEPT && a->stage == COMMIT && n == 24 && !memcmp(p + 14, a->proof + 20, 10)) {
         if (!g.h->radio(a->peer, a->lmk, true, 3))
             return;
+        g.active_rate = g.h->actual_rate ? g.h->actual_rate() : 3;
         a->trial = true;
         a->stage = TRIAL;
         a->last = g.now - 500;
@@ -263,55 +268,42 @@ void pair_rx(const uint8_t *mac, unsigned k, const uint8_t *p, unsigned n)
     }
 }
 
-/**
- * @brief 推进配对状态机并周期发送当前阶段帧。
- *
- * 没有本地挑战时直接返回。处于 TRIAL_OK（临时绑定已安装到内存）时，若
- * 链路已连接且代次同步，双方各自尝试 persist(g.nv) 提交绑定：成功则写
- * BOUND 事件并清空配对状态，失败则把截止时间设为当前时间立即回滚。到达
- * 30 秒截止时间则恢复 previous 与 old_enc，复位链路/seen 和队列、重配无线、
- * 写 PAIR_TIMEOUT 并清空状态。发起方进入 TRIAL_OK 后只等待同步，不重复
- * 发送；响应方每 350 ms 重发 TRIAL_OK，弥补丢失的最终确认。
- *
- * 其他阶段满 30 秒时，若已配置临时无线则先恢复原设置；只有主动寻找或
- * 已进入握手阶段才写 PAIR_TIMEOUT，然后清空状态。发送间隔小于 195 ms
- * 时直接等待。主动寻找且无阶段、已开始超过 1.4 秒时选择候选：只有一个
- * 候选且无人主动时选择它；或只有一个主动候选且本机 MAC 小于对端时由
- * 本机发起；选中后进入 INVITE。最后更新发送时间：有阶段发送该阶段帧，
- * 仅寻找时广播 4 字节 DISCOVER。
- *
- * @return 本 tick 已成功提交一帧无线发送时返回 true。
- */
+/** @brief 结束试连。调用前须先将 g.nv 指向提交或回滚后的配置。 */
+void pair_finish(bool success)
+{
+    memset(&g.pair, 0, sizeof g.pair);
+    g.running_enc = cfg_now.enc;
+    if (!success || !g.synced) {
+        g.seen = 0;
+        g.linked = g.remote_hot = g.guest = false;
+        purge(true);
+    }
+    if (g.standalone)
+        g.radio_sleep_at = g.now + 900;
+    configure_radio();
+    event(success ? BOUND : PAIR_TIMEOUT);
+}
+
+/** 发现、试连、代次同步。持久化后的双方确认与断电恢复由 change.c 推进。 */
 bool pair_tick(void)
 {
     Pairing *a = &g.pair;
     if (!a->nonce)
         return false;
     if (a->stage == TRIAL_OK) {
-        // Neither the trial nor a lost final acknowledgement overwrites the old
-        // NVS binding. Commit only on a normal two-way generation handshake.
+        if (change_pending())
+            return false;
+        // Bidirectional generation sync starts the guarded write. Only a
+        // durable peer vote can authorize the coordinator to commit it.
         if (g.linked && g.synced) {
-            if (persist(&g.nv)) {
-                event(BOUND);
-                memset(a, 0, sizeof *a);
-                // The other end may still need our echo of its epoch before committing.
-                if (g.standalone)
-                    g.radio_sleep_at = g.now + 900;
-                configure_radio();
+            uint32_t id = a->initiator ? a->nonce : a->other;
+            if (change_stage(&a->previous, &g.nv, CHANGE_PAIR, a->initiator, id))
                 return false;
-            }
             a->until = g.now;
         }
         if (due(a->until)) {
             g.nv = a->previous;
-            g.running_enc = a->old_enc;
-            g.seen = 0;
-            g.linked = false;
-            g.remote_hot = false;
-            purge(true);
-            configure_radio();
-            event(PAIR_TIMEOUT);
-            memset(a, 0, sizeof *a);
+            pair_finish(false);
             return false;
         }
         if (a->initiator || age(a->last) < 350)

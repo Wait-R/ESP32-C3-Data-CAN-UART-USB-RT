@@ -41,6 +41,7 @@ static struct {
 } driver;
 typedef enum { NONE, PMK, ADD, MODIFY, RATE, DELETE_OLD } Failure;
 static Failure fail;
+static bool reject_lr;
 
 esp_err_t esp_now_set_pmk(const uint8_t *pmk)
 {
@@ -81,7 +82,7 @@ esp_err_t esp_now_del_peer(const uint8_t *address)
 esp_err_t esp_now_set_peer_rate_config(const uint8_t *address, esp_now_rate_config_t *config)
 {
     assert(address[5] < 2 && driver.slot[address[5]].present && config);
-    if (fail == RATE)
+    if (fail == RATE || (reject_lr && config->rate == WIFI_PHY_RATE_LORA_250K))
         return ESP_FAIL;
     driver.rate = config->rate;
     return ESP_OK;
@@ -131,6 +132,12 @@ int main(void)
     expect_rollback(0, DELETE_OLD);
     assert(radio_configure(mac[0], lmk[0], true, 3));
     check(0, 0);
-    puts("PASS ESP-NOW peer keys, reboot, rate change and rollback");
+    assert(radio_actual_rate() == 3);
+    reject_lr = true;
+    assert(radio_configure(mac[0], lmk[0], true, 3));
+    assert(radio_actual_rate() == 2 && driver.rate == WIFI_PHY_RATE_6M);
+    radio_peer_reset();
+    assert(!radio_actual_rate());
+    puts("PASS ESP-NOW peer keys, reboot, rate change, fallback telemetry and rollback");
     return 0;
 }

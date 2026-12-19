@@ -41,8 +41,25 @@ static bool transmitting; // core task only, released after consuming the ISR ou
 static atomic_int completion;
 static atomic_uint bus_drops;
 static atomic_uint bus_faults[C3_CAN_OTHER + 1];
+static atomic_uint bus_off_seen, recovery_complete;
 static uint32_t last_start, last_status;
-static bool recovering;
+static bool recovering; // only the core task starts and retires a recovery
+
+static bool IRAM_ATTR bus_state(twai_node_handle_t node, const twai_state_change_event_data_t *event,
+                                void *ctx)
+{
+    (void)node;
+    (void)ctx;
+    if (event->new_sta == TWAI_ERROR_BUS_OFF) {
+        if (!atomic_exchange(&bus_off_seen, 1))
+            atomic_fetch_add(&bus_faults[C3_CAN_BUS_OFF], 1);
+    } else if (event->old_sta == TWAI_ERROR_BUS_OFF && event->new_sta == TWAI_ERROR_ACTIVE) {
+        // This is the edge on which IDF 6.1 releases the interrupted TX slot.
+        atomic_store(&bus_off_seen, 0);
+        atomic_store(&recovery_complete, 1);
+    }
+    return false;
+}
 
 static bool IRAM_ATTR bus_error(twai_node_handle_t node, const twai_error_event_data_t *event, void *ctx)
 {
@@ -61,9 +78,18 @@ static void report_bus(uint32_t now)
     unsigned n = atomic_exchange(&bus_drops, 0);
     if (n)
         c3_can_rx_lost(n, now);
+    // The controller can recover and enter bus-off again between two status
+    // polls. Only another explicit recover() can produce a second completion.
+    bool resumed = atomic_exchange(&recovery_complete, 0) && recovering;
+    if (resumed) {
+        c3_can_recovered();
+        recovering = false;
+    }
     // 先记失败帧数，最后记控制器给出的具体原因。
     int done = atomic_exchange(&completion, 0);
-    if (done && transmitting) {
+    if ((done || resumed) && transmitting) {
+        // IDF releases the old TX slot on recovery. If the controller never
+        // reported TX_DONE, retire that ticket as aborted, never as success.
         c3_can_complete(done, now);
         transmitting = false;
     }
@@ -135,17 +161,25 @@ static void recessive(void)
 /**
  * @brief 停止并删除当前 TWAI 节点，清空接收队列。
  *
- * 总线关闭（bus-off）状态下节点已经被硬件禁用，因此忽略 disable 返回值；
- * 删除节点可避免重新使能时恢复旧发送。随后把 TX 置为隐性并复位在途标志。
+ * Bus-Off 期间 disable 可能返回已停用。若恢复中断恰好在删除前到达，
+ * 需再次停用刚恢复的节点。删除节点可避免重新使能时恢复旧发送。
  */
 static void stop_bus(void)
 {
     if (bus) {
         // Merely disabling a node can resume its previous transmission when re-enabled.
-        twai_node_disable(bus); // a bus-off node is already disabled
-        ESP_ERROR_CHECK(twai_node_delete(bus));
+        esp_err_t disabled = twai_node_disable(bus);
+        esp_err_t deleted = twai_node_delete(bus);
+        if (disabled == ESP_ERR_INVALID_STATE && deleted == ESP_ERR_INVALID_STATE &&
+            recovering && atomic_load(&recovery_complete)) {
+            twai_node_disable(bus);
+            deleted = twai_node_delete(bus);
+        }
+        ESP_ERROR_CHECK(deleted);
         report_bus(clock_ms());
         bus = NULL;
+        recovering = false;
+        atomic_store(&bus_off_seen, 0);
         recessive();
         if (transmitting) {
             c3_can_complete(0, clock_ms());
@@ -212,7 +246,7 @@ static bool start_bus(uint32_t now)
         .flags.enable_listen_only = current.listen,
     };
     const twai_event_callbacks_t callbacks = {
-        .on_rx_done = rx_done, .on_tx_done = tx_done, .on_error = bus_error,
+        .on_rx_done = rx_done, .on_tx_done = tx_done, .on_error = bus_error, .on_state_change = bus_state,
     };
     if (twai_new_node_onchip(&config, &bus) != ESP_OK) {
         bus = NULL;
@@ -242,7 +276,8 @@ bool wired_can(const C3Can *f)
     // The driver borrows both pointers until the TX completion interrupt.
     static twai_frame_t tx;
     static uint8_t payload[8];
-    if (!bus || current.listen || f->dlc > 8 || c3_paused() || transmitting) {
+    if (!bus || current.listen || f->dlc > 8 || c3_paused() || transmitting || recovering ||
+        atomic_load(&bus_off_seen)) {
         return false;
     }
     memcpy(payload, f->data, f->dlc);
@@ -262,10 +297,9 @@ bool wired_can(const C3Can *f)
  * @brief 维护 CAN 节点并读取接收帧。
  *
  * 每次调用先上报中断错误及丢弃计数。若当前配置不需要 CAN 或核心暂停则
- * 停止节点；节点不存在时每 250 ms 尝试重建一次。运行中每 250 ms 读取
- * 状态：bus-off 时调用 twai_node_recover()
- * 并置 recovering，退出 bus-off 后清除。每次最多从接收队列取 32 帧送入
- * c3_can()，避免单次轮询占用过久。
+ * 停止节点；节点不存在时每 250 ms 尝试重建一次。运行中每 250 ms 检查
+ * 是否需要发起恢复，恢复期间由状态回调通知完成。
+ * 每次最多从接收队列取 32 帧送入 c3_can()，避免单次轮询占用过久。
  */
 static void poll_bus(uint32_t now)
 {
@@ -282,18 +316,14 @@ static void poll_bus(uint32_t now)
         }
         return;
     }
-    if (now - last_status >= 250) {
+    if (!recovering && now - last_status >= 250) {
         last_status = now;
         twai_node_status_t status;
-        if (twai_node_get_info(bus, &status, NULL) == ESP_OK) {
-            if (status.state != TWAI_ERROR_BUS_OFF) {
-                if (recovering)
-                    c3_can_recovered();
-                recovering = false;
-            } else if (!recovering && twai_node_recover(bus) == ESP_OK) {
-                recovering = true;
+        if (twai_node_get_info(bus, &status, NULL) == ESP_OK && status.state == TWAI_ERROR_BUS_OFF) {
+            // twai_node_enable() samples the initial state without a callback.
+            if (!atomic_exchange(&bus_off_seen, 1))
                 c3_can_fault(C3_CAN_BUS_OFF, 1, now);
-            }
+            recovering = twai_node_recover(bus) == ESP_OK;
         }
     }
     C3Can f;

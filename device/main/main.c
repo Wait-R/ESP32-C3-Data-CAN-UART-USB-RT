@@ -19,12 +19,12 @@
 
 /** @brief NVS 句柄，指向 "store" 分区中的 "c3link" 命名空间。 */
 static nvs_handle_t storage;
-/** @brief C3Hal::load/save 的 key 与 NVS blob 名称映射：0=config，1=stats。 */
-static const char *const keys[] = {"config", "stats"};
+/** 沿用既有的配置、统计和分区，按需创建变更日志。 */
+static const char *const keys[] = {"config", "stats", "change"};
 
 /**
  * @brief 从 NVS 读取指定持久化块。
- * @param key 0=配置与绑定，1=统计。
+ * @param key 0=配置与绑定，1=统计，2=配对或加密变更日志。
  * @param buf 输出缓冲区。
  * @param size 期望的块大小；实际长度不符视为失败。
  * @return 读取成功且长度完全匹配时返回 true。
@@ -32,7 +32,7 @@ static const char *const keys[] = {"config", "stats"};
 static bool load(unsigned key, void *buf, size_t size)
 {
     size_t got = size;
-    return key < 2 && nvs_get_blob(storage, keys[key], buf, &got) == ESP_OK && got == size;
+    return key < 3 && nvs_get_blob(storage, keys[key], buf, &got) == ESP_OK && got == size;
 }
 
 /**
@@ -44,7 +44,7 @@ static bool load(unsigned key, void *buf, size_t size)
 static bool save(unsigned key, const void *buf, size_t size)
 {
     // The previous blob remains valid until NVS publishes the replacement index.
-    return key < 2 && nvs_set_blob(storage, keys[key], buf, size) == ESP_OK
+    return key < 3 && nvs_set_blob(storage, keys[key], buf, size) == ESP_OK
            && nvs_commit(storage) == ESP_OK;
 }
 
@@ -132,6 +132,7 @@ static const C3Hal hal = {
     .apply = wired_apply, .write = wired_write, .can = wired_can, .flush = wired_flush,
     .radio = radio_configure, .send = radio_send, .led = board_led,
     .random = esp_random, .reboot = esp_restart, .radio_power = radio_power,
+    .actual_rate = radio_actual_rate,
 };
 
 /**
