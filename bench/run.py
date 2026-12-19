@@ -11,6 +11,8 @@ import time
 
 import hwlib as H
 
+SUITES = ("check", "can", "can-load", "uart", "uart-load", "radio", "radio-load")
+
 
 class CheckFailed(RuntimeError):
     pass
@@ -93,6 +95,8 @@ def session(port):
 class Rig:
     """索引 0/1 是命令行明确指定的 A/B。每次运行只使用本次采集的配置。"""
 
+    session = staticmethod(session)
+
     def __init__(self, ports, macs, log):
         self.ports = ports
         self.macs = macs
@@ -117,16 +121,28 @@ class Rig:
             check(time.monotonic() < deadline, "双端未恢复同步")
             time.sleep(0.25)
 
+    def check_local(self, i, snap):
+        label = "AB"[i]
+        check(snap.mode == 6 and snap.config_via_usb and snap.radio_on is False,
+              f"{label} 请预先设为 M06，使用原生 USB，等待无线关闭后再试")
+        check(not (snap.hot or snap.temp_alarm or snap.pairing), f"{label} 温度或配对状态异常")
+        if snap.fw_patch >= 6:
+            status = self.ports[i].command(H.CMD_RATE)
+            check(status == bytes((0, 0, 0, snap.cfg.radio)),
+                  f"{label} M06 无线状态、故障标志或预设异常 {status.hex(' ')}")
+
     def prepare(self, suite):
         check(self.macs[0] != self.macs[1], "两端身份重复")
         for i, port in enumerate(self.ports):
             with session(port):
                 snap = self.read(i).local
-                check(snap.mode == 6 and snap.config_via_usb and snap.radio_on is False,
-                      "请预先将两台设备设为 M06，使用原生 USB 独立台架")
-                check(not (snap.hot or snap.temp_alarm or snap.pairing), "温度或配对状态异常")
+                self.log.info("本次基线", side="AB"[i], port=getattr(port.serial, "port", None),
+                              mac=snap.mac, peer=snap.peer, firmware=snap.fw, config=snap.cfg,
+                              temp_c=snap.temp, peak_c=snap.max_temp, flags=snap.flag_names,
+                              history=snap.history, errors=snap.errors, drops=snap.drops)
                 check((snap.fw_major, snap.fw_minor) == (2, 0)
                       and snap.fw_patch >= (6 if suite == "radio" else 5), "固件版本不支持此测试")
+                self.check_local(i, snap)
                 self.baseline.append(snap)
                 self.current.append(snap.cfg)
             port.set_wire_mode("can")
@@ -135,7 +151,11 @@ class Rig:
                   "两端必须预先相互绑定")
             check(self.current[0].enc == self.current[1].enc, "两端原始加密开关不同")
         self.log.info("已验证两端身份及基线", firmware=[x.fw for x in self.baseline],
-                      can=[x.cfg.can for x in self.baseline])
+                      can=[x.cfg.can for x in self.baseline],
+                      mutual_pair=all(s.peer == self.macs[1-i] for i, s in enumerate(self.baseline)))
+        # Save both baselines before any APPLY. Only a final suite PASS means completion.
+        if self.log.json_path is not None:
+            self.log.save_json()
 
     def apply(self, i, cfg, peer=None):
         indices = (i,) if peer is None else (i, 1-i)
@@ -180,15 +200,27 @@ class Rig:
                         check(observed.cfg in self.written[i], "检测到外部配置，跳过恢复")
                         recovery.command(H.CMD_APPLY, original.raw[:52])
                         check(self.read(i).local.raw[:52] == original.raw[:52], "恢复回读不一致")
-                self.log.info(f"{'AB'[i]} 已确认原配置")
+                with session(recovery):
+                    active = self.read(i).local
+                    check(active.raw[:52] == original.raw[:52], "退出配置后回读不一致")
+                    self.check_local(i, active)
+                self.log.info(f"{'AB'[i]} 已确认原配置", temp_c=active.temp, radio_on=active.radio_on)
             except Exception as exc:
                 errors.append(f"{'AB'[i]} 恢复失败，{exc}")
         check(not errors, " / ".join(errors))
 
-    def run(self, suite):
-        self.prepare(suite)
+    def run(self, suite, seconds=10):
+        check(suite in SUITES, "未知测试项目")
+        self.prepare(suite.removesuffix("-load"))
         try:
-            {"can": self.can_matrix, "radio": self.radio_matrix, "uart": self.uart_matrix}[suite]()
+            if suite == "can-load":
+                from can_load import run_can_load
+                run_can_load(self, seconds)
+            elif suite in ("uart-load", "radio-load"):
+                from stream_load import run_stream_load
+                run_stream_load(self, seconds, wireless=suite == "radio-load")
+            elif suite != "check":
+                {"can": self.can_matrix, "radio": self.radio_matrix, "uart": self.uart_matrix}[suite]()
         except (Exception, KeyboardInterrupt) as exc:
             self.log.fail("业务测试中断", error=f"{type(exc).__name__} {exc}")
             raise
@@ -203,7 +235,24 @@ class Rig:
         for label, a, b, counts in zip("AB", start, self.counters(), expected):
             delta = H.can_stats_delta(a, b)
             changed = {k: v for k, v in delta.named.items() if v}
+            self.log.info("CAN 统计增量", side=label, counts=changed)
             check(changed == counts, f"{label} 统计增量 {changed}，预期 {counts}")
+
+    def stats_burst(self):
+        # Queue multiple requests in a single USB write to exercise the 2.0.6 FIFO.
+        before = self.counters()
+        for label, port, initial in zip("AB", self.ports, before):
+            tickets = [port._next_seq() for _ in range(16)]
+            port.write(b"".join(H.encode_frame(H.TYPE_CAN_STATS, t) for t in tickets))
+            end = time.monotonic() + 2.5
+            while len(port.stats) < len(tickets) and time.monotonic() < end:
+                port.poll()
+            rows = port.drain_can_stats()
+            check([r.seq for r in rows] == tickets, f"{label} 连续统计回复缺失、重复或乱序")
+            check(all(r.named == initial.named for r in rows),
+                  f"{label} 空闲连续查询计数发生变化")
+        check(self.capture(0.15) == [([], []), ([], [])], "连续统计查询出现额外报文")
+        self.log.pass_("M06 两端各 16 次连续统计查询")
 
     def capture(self, duration):
         end = time.monotonic() + duration
@@ -241,6 +290,10 @@ class Rig:
 
         for i in (0, 1):
             self.apply(i, replace(self.current[i], can=500000))
+        if all(s.fw_patch >= 6 for s in self.baseline):
+            self.stats_burst()
+        else:
+            self.log.skip("连续统计查询", "两端均需 2.0.6")
         before = self.counters()
         for ext, ident, n in ((False, 0x111, 0), (False, 0x222, 4), (False, 2047, 8),
                               (True, 0x18FF0100, 0), (True, 0x1FFFFFFF, 1), (True, 0x18FF0200, 8)):
@@ -363,20 +416,27 @@ class Rig:
             self.log.pass_("M07 USB 原路回环", side="AB"[i])
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("can", "radio", "uart"))
+    parser.add_argument("suite", choices=SUITES)
+    parser.add_argument("--seconds", type=int, help="仅用于 -load，1 至 600 秒，默认 10")
     parser.add_argument("--mac-a", required=True, type=normalize_mac)
     parser.add_argument("--mac-b", required=True, type=normalize_mac)
     parser.add_argument("--report", type=Path, help="可选的本地 JSON 验收报告")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.seconds is not None and (not args.suite.endswith("-load") or not 1 <= args.seconds <= 600):
+        parser.error("--seconds 仅适用于 -load 项目，请填 1 至 600 的整数")
     if args.report and (args.report.suffix.lower() != ".json" or args.report.exists()):
         parser.error("--report 请指定新的 .json 文件，保留已有结果")
     macs = [args.mac_a, args.mac_b]
+    if macs[0] == macs[1]:
+        parser.error("A、B 必须是不同设备")
     with H.Results(args.suite, json_path=args.report, echo=True) as log:
+        log.info("开始测试", mac_a=macs[0], mac_b=macs[1], python=sys.version.split()[0],
+                 seconds=(args.seconds or 10) if args.suite.endswith("-load") else None)
         try:
             with connect(macs) as ports:
-                Rig(ports, macs, log).run(args.suite)
+                Rig(ports, macs, log).run(args.suite, args.seconds or 10)
         except (Exception, KeyboardInterrupt) as exc:
             log.fail(args.suite, error=f"{type(exc).__name__} {exc}")
             return 1

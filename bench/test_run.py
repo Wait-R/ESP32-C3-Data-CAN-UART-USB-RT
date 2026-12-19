@@ -61,6 +61,8 @@ class Board:
         return bytes(raw)
 
     def rate(self):
+        if self.active.mode in (5, 6):
+            return bytes([0, 0, 0, self.cfg.radio])
         selected = self.active.radio or 1
         return bytes([selected, selected, 1, self.cfg.radio])
 
@@ -87,6 +89,10 @@ class Board:
             raise OSError("simulated disconnect")
         if not raw.startswith(H.MAGIC):
             self.rx += raw
+            return len(raw)
+        if len(raw) > 18 and raw[9] == H.TYPE_CAN_STATS:
+            for offset in range(0, len(raw), 18):
+                self.write(raw[offset:offset+18])
             return len(raw)
         f = H.decode_frame(raw)
         op = f.type
@@ -126,7 +132,9 @@ class Board:
         elif op == 14:
             result = struct.pack("<Bb2x10I", 2, -55, 4500, 4500, 0, 0, 0, 2, 4, 9000, 450000, 0)
         elif op == 15:
-            result = self.rate() + self.other.rate()
+            result = self.rate()
+            if self.active.mode == self.other.active.mode == 3:
+                result += self.other.rate()
         elif op != 12:
             raise AssertionError(f"unexpected command {op}")
         self.rx += H.encode_frame(op | 128, f.seq, b"\x00" + result)

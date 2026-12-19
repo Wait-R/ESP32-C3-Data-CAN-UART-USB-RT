@@ -2,3 +2,6 @@ __pycache__/
 *.json
 *.jsonl
 *.log
+.venv/
+reports/
+wheels/
