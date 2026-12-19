@@ -2,6 +2,7 @@
 *.tel -text -whitespace
 *.pdf binary
 *.stl binary
+*.step binary
 *.zip binary
 *.png binary
 *.ico binary
