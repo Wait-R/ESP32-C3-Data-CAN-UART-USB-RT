@@ -46,8 +46,10 @@ Content-Type: application/json
       <pre>window.C3.methods()
 window.C3.devices()
 window.C3.cmd("state", [], "SIM-A")
-window.C3.cmd("log", [], "SIM-A")</pre>
-      <small>state 返回当前工作台缓存。query 主动读取两端设备，仅配置期间可用。</small>
+window.C3.cmd("log", [], "SIM-A")
+await window.C3.cmd("history", [4, 0, 0], "SIM-A")</pre>
+      <small>state 返回当前工作台缓存。query 和 history 仅配置期间可用。</small>
+      <small>history 参数依次为类型（1 事件、2 趋势、3 CAN、4 生命周期）、设备（0 本端、1 对端）、游标（首次传 0，返回的 next 非零时可继续）。</small>
     </section>
   </div>
 </template>

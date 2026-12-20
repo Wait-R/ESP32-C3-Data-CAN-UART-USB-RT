@@ -16,6 +16,7 @@ export const op = {
   ping: 13,
   test: 14,
   radioStatus: 15,
+  history: 16,
   bytes: 32,
   can: 33,
   canResult: 34,
@@ -266,7 +267,7 @@ export function unpack(a: Uint8Array): Config {
     resistor: v.getUint32(48, true),
   }
 }
-const historyNames = [
+export const historyNames = [
   '',
   '无线断线',
   '连接恢复',
@@ -283,7 +284,7 @@ const historyNames = [
   '配置已更改',
   '链路同步清空',
   '配置会话超时',
-  '重传超时',
+  '无线重传',
   '存储异常',
   '配对超时',
   'CAN 未收到 ACK',
@@ -293,6 +294,16 @@ const historyNames = [
   'CAN 仲裁失败',
   'CAN 启动失败',
   'CAN 发送失败',
+  '设备启动',
+  '恢复出厂',
+  '清除普通统计',
+  '软件重启',
+  'CAN 其他错误',
+  'CAN 总线恢复',
+  'CAN 接收丢弃',
+  'CAN 发送丢弃',
+  'CAN 非法帧',
+  'CAN 发送取消',
 ]
 export function snapshot(data: Uint8Array) {
   if (data.length < 140) throw Error('状态长度异常')

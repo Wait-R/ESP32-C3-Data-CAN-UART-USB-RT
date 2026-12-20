@@ -22,6 +22,8 @@ import {
 import type { Port, Session, SerialOptions, Config, CanFrame, Test, Status } from './types'
 import { simulate, releaseSim, simDestination } from './sim'
 import { CanTracker, hasReceipts, newCanState } from './can'
+import { decodeHistory, historyRequest, historyBlock, type HistoryKind } from './history'
+export type { HistoryKind } from './history'
 export * from './types'
 
 const sims = ['SIM-A', 'SIM-B'].map((path) => ({ path, product: 'C3Link 模拟器' }))
@@ -172,7 +174,7 @@ function receive(s: Session, data: Uint8Array) {
               '配置密码错误',
               '请重新进入配置',
               '对端未确认，请重新读取两端状态',
-              '写入存储失败',
+              p.k === op.history ? '读取历史存储失败' : '写入存储失败',
               '设备忙，请稍后再试',
               '本端保存失败，请重新读取两端状态',
               '对端保存失败，请重新读取两端状态',
@@ -212,8 +214,7 @@ async function request(
   if (s.mode === 'test' && ![op.stop, op.test, op.leave, op.radioStatus].includes(k)) throw Error('请先停止无线测试')
   ch.last = Date.now()
   if (s.sim) {
-    simulate(s, k, data, password)
-    return new Uint8Array()
+    return simulate(s, k, data, password) ?? new Uint8Array()
   }
   const id = (ch.id = (ch.id % 65535) + 1)
   let frame = encode(k, id, data)
@@ -454,6 +455,18 @@ export function stopTest(s: Session) {
     await request(s, op.stop)
     s.mode = 'config'
     await read(s)
+  })
+}
+export function history(s: Session, kind: HistoryKind, target = 0, before = 0) {
+  const data = historyRequest(kind, target, before)
+  const device = () => (target ? s.remote : s.status)?.mac
+  const mac = device()
+  return channel(s).serial(async () => {
+    const reason = historyBlock(s, target)
+    if (reason) throw Error(reason)
+    if (!mac || mac !== device()) throw Error('历史记录来源已变化，请重新读取')
+    const reply = await request(s, op.history, data)
+    return { target, mac, ...decodeHistory(reply, kind, before) }
   })
 }
 export function queryCan(s: Session) {

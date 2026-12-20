@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {ref, computed} from 'vue'
 import { Trash2, Download, History, Cpu } from 'lucide-vue-next'
+import HistoryPanel from './HistoryPanel.vue'
 import {clearStats} from './engine'
 import {run, save, stamp, type Workspace} from './work'
 const p=defineProps<{w:Workspace}>()
@@ -18,11 +19,13 @@ function clear(){
 </script>
 <template>
   <div class="stack">
+    <HistoryPanel :s="s"/>
     <div class="row wrap">
+      <small>清除普通统计和近期事件会保留历史诊断</small>
       <small>{{w.updated?'快照时间 '+stamp(w.updated):'进入配置后可读取设备统计'}}</small>
       <div class="spacer"></div>
       <button @click="download"><Download/>导出记录</button>
-      <button class="danger" :disabled="s.mode!=='config'" @click="clear"><Trash2/>{{confirm?'确认清除本端统计与历史':'清除本端统计'}}</button>
+      <button class="danger" :disabled="s.mode!=='config'" @click="clear"><Trash2/>{{confirm?'确认清除普通统计与近期事件':'清除本端统计'}}</button>
     </div>
     <div class="grid">
       <section class="panel" v-for="side in sides" :key="side.name">

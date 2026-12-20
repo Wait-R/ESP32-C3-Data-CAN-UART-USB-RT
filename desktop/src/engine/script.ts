@@ -76,6 +76,7 @@ export async function install() {
       peer: () => get().remote,
       events: () => get().events,
       warnings: () => get().status?.history,
+      history: (kind: hub.HistoryKind, target = 0, before = 0) => hub.history(get(), kind, target, before),
       log: () => traffic.get(get()) || [],
       chart: () => (traffic.get(get()) || []).map((e) => [e.time, e.length, e.dir]),
       pair: () => hub.pair(get()),

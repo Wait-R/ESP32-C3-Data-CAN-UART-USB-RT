@@ -2,9 +2,79 @@ import {StressRun} from '../src/engine/stress.ts'
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {CanTracker, newCanState, hasReceipts} from '../src/engine/can.ts'
-import {Decoder, concat, encode, hasRadioStatus, op, packCan, radioStatus, snapshot, uart7, Uart7Decoder} from '../src/engine/codec.ts'
+import {decodeHistory, hasHistory, historyRequest, historyBlock} from '../src/engine/history.ts'
+import {crc, Decoder, concat, encode, hasRadioStatus, op, packCan, radioStatus, snapshot, uart7, Uart7Decoder} from '../src/engine/codec.ts'
 import {fileLimits, filePlan} from '../src/engine/file.ts'
 import {Capture, Samples, Integrity, checksum, compose, encoder, hex, unhex, parseFrame, saveTrace, loadTrace, checkParser} from '../src/data.ts'
+
+test('history queries require a stable configuration session, correct side and firmware version',()=>{
+  const s={state:'open',mode:'config',status:{fw:'2.1.0',linked:true,peer:'B'},remote:{fw:'2.1.0',mac:'B'}}
+  assert.equal(historyBlock(s,1),'')
+  s.remote.fw='2.0.7'
+  assert.ok(!hasHistory('2.0.7') && hasHistory('2.1.0') && hasRadioStatus('2.1.0'))
+  assert.equal(historyBlock(s,0),'')
+  assert.match(historyBlock(s,1),/固件/)
+  s.remote.mac='C'
+  assert.match(historyBlock(s,1),/对端/)
+  s.mode='test'
+  assert.match(historyBlock(s,0),/配置/)
+  assert.deepEqual([...historyRequest(2,1,0x12345678)],[1,2,0x78,0x56,0x34,0x12])
+  for (const args of [[5,0,0],[3,2,0],[2,false,0],[4,1,1],[2,1,-1],[2,1,0x100000000],[3,0,0.5]])
+    assert.throws(()=>historyRequest(...args))
+})
+test('history page schema, CRC, signed samples, rollover, order and cursor validation',()=>{
+  const d=Buffer.alloc(72)
+  d.set([1,2,2,3])
+  d.writeUInt32LE(0xffffffff,4)
+  d.writeUInt32LE(1,8)
+  d.writeUInt32LE(0xffffffff,40)
+  d.writeInt16LE(-53,20)
+  d.writeInt8(-89,26)
+  d[29]=99
+  d.writeUInt16LE(300,34)
+  d.writeInt16LE(-32768,52)
+  d[61]=255
+  function seal(){
+    for(const i of [8,40]) d.writeUInt32LE(crc(d.subarray(i,i+28)),i+28)
+  }
+  seal()
+  const page=decodeHistory(d,2,3)
+  assert.equal(page.next,0xffffffff)
+  assert.equal(page.flags,3)
+  assert.deepEqual(page.rows.map(r=>[r.temp,r.rssi,r.online,r.span]),[[-5.3,-89,99,300],[null,null,null,0]])
+  assert.throws(()=>decodeHistory(d,1))
+  assert.throws(()=>decodeHistory(d,2,1))
+  assert.throws(()=>decodeHistory(d.subarray(0,-1),2))
+  d[28]++
+  assert.throws(()=>decodeHistory(d,2),/校验/)
+  d[29]=101
+  seal()
+  assert.throws(()=>decodeHistory(d,2),/在线率/)
+  d[29]=80
+  d[4]=1
+  seal()
+  assert.throws(()=>decodeHistory(d,2),/游标/)
+  for(const seq of [1,2,0]){
+    d.writeUInt32LE(seq,40)
+    seal()
+    assert.throws(()=>decodeHistory(d,2),/顺序/)
+  }
+})
+test('lifetime counters survive JSON without IEEE-754 rounding, empty unmounted pages stay distinct',()=>{
+  const bytes=Buffer.alloc(168)
+  bytes.set([1,4,1,0])
+  bytes.writeInt16LE(-32768,16)
+  bytes.writeBigUInt64LE(0xffffffffffffffffn,32)
+  bytes.writeBigUInt64LE(0x1234567890abcdefn,152)
+  const page=JSON.parse(JSON.stringify(decodeHistory(bytes,4)))
+  assert.equal(page.rows[0].rxBytes,'18446744073709551615')
+  assert.equal(page.rows[0].ntcFaults,0x1234567890abcdefn.toString())
+  assert.equal(page.rows[0].peak,null)
+  assert.equal(page.flags,0)
+  assert.deepEqual(decodeHistory(Uint8Array.of(1,3,0,0,0,0,0,0),3).rows,[])
+  assert.throws(()=>decodeHistory(bytes,4,1))
+  assert.throws(()=>decodeHistory(bytes.subarray(0,-1),4))
+})
 
 test('LEAVE identifies the raw tail exactly across every split, including seven-bit tags',()=>{
   const reply=encode(op.leave|128,12,Uint8Array.of(0))

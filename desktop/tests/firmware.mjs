@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { preview } from 'vite'
 import { chromium } from 'playwright-core'
-import { encode, op } from '../src/engine/codec.ts'
+import { hasHistory } from '../src/engine/history.ts'
+import { encode, op, hasRadioStatus } from '../src/engine/codec.ts'
 
 const adapter = process.env.C3_NODES || fileURLToPath(new URL('../../.build/nodes.exe', import.meta.url))
 const fixture = await build({
@@ -114,7 +115,7 @@ try {
   assert.equal(await page.evaluate(() => window.writes), 0)
   console.log('PASS native USB fragmented passive CAN, raw RX counted once, no probe or TX')
   const initial = await call('enter', a)
-  const modern=Number(initial.status.fw.split('.')[2])>=6
+  const modern=hasRadioStatus(initial.status.fw)
   if(process.env.C3_EXPECT_FW)assert.equal(initial.status.fw,process.env.C3_EXPECT_FW)
   if(modern){
     assert.ok(initial.status.radio.powered && initial.remote.radio.powered)
@@ -128,6 +129,26 @@ try {
   assert.equal(initial.status.viaUSB, true)
   assert.equal(initial.peer.baud, 115200)
   assert.equal(initial.remote.mac, initial.status.peer)
+  const history = hasHistory(initial.status.fw)
+  if (history) {
+    const local = await call('history',a,4)
+    const remote = await call('history',a,4,1)
+    assert.equal(local.mac, initial.status.mac)
+    assert.equal(remote.mac, initial.remote.mac)
+    assert.equal(local.flags, 1)
+    assert.equal(remote.flags, 1)
+    assert.ok(local.rows[0].boots >= 1)
+    assert.equal(typeof remote.rows[0].rxBytes,'string')
+    for(const kind of [1,2,3]){
+      const page=await call('history',a,kind,1)
+      assert.equal(page.kind,kind)
+      assert.ok(page.rows.length<=8)
+    }
+    console.log('PASS local and remote history pages read through the C pair')
+  } else {
+    await assert.rejects(call('history',a,4),/固件/)
+    assert.ok(!await page.evaluate(()=>window.kinds.includes(16)))
+  }
   await call('exit', a)
   const beforeWrongPort=await page.evaluate(()=>window.writes)
   await assert.rejects(call('send',a,[1]),/仅用于配置/)
@@ -188,6 +209,10 @@ try {
   assert.equal(second.status.viaUSB, false)
   assert.equal(second.config.bits, 7)
   assert.equal(second.peer.name, '现场主机')
+  if (history) {
+    assert.equal((await call('history',b,4,1)).mac,initial.status.mac)
+    console.log('PASS fragmented 7-bit remote lifetime snapshot')
+  }
   const raw7=[0x49,0x57,0,0x40,0x50,0x7f]
   await page.evaluate(data=>{window.onLeave=data},raw7)
   await call('exit',b)
@@ -330,6 +355,17 @@ try {
   const restored=await call('enter',a)
   assert.equal(restored.requiresConfig,false)
   if(modern)assert.equal(restored.status.radio.powered,false)
+  if (history) {
+    const view=await call('history',a,4)
+    assert.ok(BigInt(view.rows[0].canFailed)>=1n)
+    const errors=(await call('history',a,3)).rows
+    for(const code of [19,25])assert.ok(errors.some(r=>r.code===code && r.mode===6 && r.can===500000 && r.count>=1))
+    const before=await page.evaluate(()=>window.writes)
+    await assert.rejects(call('history',a,1,1),/对端/)
+    await assert.rejects(call('history',a,2,false),/参数/)
+    assert.equal(await page.evaluate(()=>window.writes),before)
+    console.log('PASS M06 failed CAN reaches fault history and lifetime totals, unavailable remote and bad target stay passive')
+  }
   await call('exit',a)
   assert.ok(await call('sendCan',a,frame)>0)
   console.log('PASS reconnect invalidates routes and keeps passive RX until configuration refresh')
