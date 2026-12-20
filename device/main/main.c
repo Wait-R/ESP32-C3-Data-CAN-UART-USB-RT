@@ -19,20 +19,29 @@
 
 /** @brief NVS 句柄，指向 "store" 分区中的 "c3link" 命名空间。 */
 static nvs_handle_t storage;
-/** 沿用既有的配置、统计和分区，按需创建变更日志。 */
-static const char *const keys[] = {"config", "stats", "change"};
+/** 沿用原分区和既有键，过温锁存只在状态切换时写入。 */
+static const char *const keys[C3_STORAGE_COUNT] = {
+    "config", "stats", "change", [C3_STORAGE_THERMAL] = "thermal",
+};
 
 /**
  * @brief 从 NVS 读取指定持久化块。
- * @param key 0=配置与绑定，1=统计，2=配对或加密变更日志。
+ * @param key 0=配置与绑定，1=统计，2=配对或加密变更日志，3=过温锁存。
  * @param buf 输出缓冲区。
  * @param size 期望的块大小；实际长度不符视为失败。
- * @return 读取成功且长度完全匹配时返回 true。
+ * @return 读取成功且长度匹配时返回 true。旧版或新设备缺少过温键时按未锁存处理。
  */
 static bool load(unsigned key, void *buf, size_t size)
 {
+    if (key >= C3_STORAGE_COUNT)
+        return false;
     size_t got = size;
-    return key < 3 && nvs_get_blob(storage, keys[key], buf, &got) == ESP_OK && got == size;
+    esp_err_t err = nvs_get_blob(storage, keys[key], buf, &got);
+    if (key == C3_STORAGE_THERMAL && err == ESP_ERR_NVS_NOT_FOUND && size == sizeof(uint8_t)) {
+        *(uint8_t *)buf = 0;
+        return true;
+    }
+    return err == ESP_OK && got == size;
 }
 
 /**
@@ -44,7 +53,7 @@ static bool load(unsigned key, void *buf, size_t size)
 static bool save(unsigned key, const void *buf, size_t size)
 {
     // The previous blob remains valid until NVS publishes the replacement index.
-    return key < 3 && nvs_set_blob(storage, keys[key], buf, size) == ESP_OK
+    return key < C3_STORAGE_COUNT && nvs_set_blob(storage, keys[key], buf, size) == ESP_OK
            && nvs_commit(storage) == ESP_OK;
 }
 

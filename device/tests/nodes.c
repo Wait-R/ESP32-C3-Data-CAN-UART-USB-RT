@@ -3,11 +3,17 @@
 #include <stdlib.h>
 #include <assert.h>
 
+// 2.0.6 persistent slots. The thermal latch must not resize or repurpose them.
+_Static_assert(sizeof(Settings) == 132 && sizeof(Stats) == 64 && sizeof(ChangeRecord) == 276,
+               "Legacy NVS layouts changed");
+
 typedef struct {
     Node node;
     unsigned n, port, count;
-    uint8_t data[65536], nv[3][384], air[C3_MTU];
-    unsigned nv_len[3], size;
+    uint8_t data[65536], nv[C3_STORAGE_COUNT][384], air[C3_MTU];
+    unsigned nv_len[C3_STORAGE_COUNT], size;
+    bool fail_thermal;
+    unsigned thermal_writes;
     uint8_t rgb[3];
     C3Can can;
     bool tx_pending, tx_fail;
@@ -33,6 +39,11 @@ static void pick(unsigned i)
 }
 static bool load(unsigned k, void *p, size_t n)
 {
+    assert(k < C3_STORAGE_COUNT);
+    if (k == C3_STORAGE_THERMAL && !me.nv_len[k] && n == sizeof(uint8_t)) {
+        *(uint8_t *)p = 0;
+        return true;
+    }
     if (me.nv_len[k] != n)
         return false;
     memcpy(p, me.nv[k], n);
@@ -40,7 +51,14 @@ static bool load(unsigned k, void *p, size_t n)
 }
 static bool save(unsigned k, const void *p, size_t n)
 {
-    assert(k < 3 && n <= sizeof me.nv[0]);
+    assert(k < C3_STORAGE_COUNT && n <= sizeof me.nv[0]);
+    if (k == C3_STORAGE_THERMAL) {
+        ++me.thermal_writes;
+        if (me.fail_thermal) {
+            me.fail_thermal = false;
+            return false;
+        }
+    }
     if ((k == 0 && fail_config == (int)current) || (k == 2 && fail_guard == (int)current)) {
         fail_config = fail_guard = -1;
         return false;
@@ -162,6 +180,7 @@ static void boot(unsigned i)
     const uint8_t mac[] = {2, 1, 2, 3, 4, (uint8_t)i};
     me.size = me.n = me.count = 0;
     me.tx_pending = false;
+    me.reboot = false;
     me.powered = me.bound = false;
     c3_init(&hal, mac, now);
 }
@@ -354,6 +373,15 @@ static void config(void)
     assert(!g.host && !B.node.guest);
     puts("PASS two-end apply, password, test probe, heartbeat and idle timeout");
 }
+static void cool_samples(unsigned ms)
+{
+    while (ms) {
+        unsigned step = ms > C3_NTC_SAMPLE_MS ? C3_NTC_SAMPLE_MS : ms;
+        run(step);
+        c3_temperature(1320, now);
+        ms -= step;
+    }
+}
 static void heat(void)
 {
     A.n = B.n = 0;
@@ -373,8 +401,7 @@ static void heat(void)
     leave();
     assert(c3_paused());
     c3_temperature(1320, now);
-    run(4999);
-    c3_temperature(1320, now);
+    cool_samples(4999);
     assert(g.hot);
     run(1);
     c3_temperature(1320, now);
@@ -385,8 +412,7 @@ static void heat(void)
     enter();
     c3_temperature(170, now);
     c3_temperature(1320, now);
-    run(5200);
-    c3_temperature(1320, now);
+    cool_samples(5200);
     assert(g.host && !g.hot && c3_paused());
     leave();
     puts("PASS NTC, hot stop, 5 s cool-down, offline purge and overlapping pauses");
@@ -668,6 +694,107 @@ static void fresh_pair(void)
     boot(1);
     pick(0);
 }
+static void thermal_reboot(void)
+{
+    fresh_pair();
+    online = 1;
+    C3Config c = cfg_now;
+    c.mode = 5;
+    assert(save_config(&c));
+    c3_temperature(1320, now);
+    clear_stats();
+    assert(!A.nv_len[C3_STORAGE_THERMAL]);
+    boot(0); // Legacy settings and stats, no thermal record.
+    assert(!c3_paused() && !A.thermal_writes && g.stats.peak == 250 && cfg_now.mode == 5);
+    uart_blocked = true;
+    c3_input(C3_USB, (const uint8_t *)"queued", 6, now);
+    run(10);
+    assert(g.local_uart.used && !A.n);
+    c3_temperature(180, now);
+    uart_blocked = false;
+    assert(c3_paused() && A.thermal_writes == 1);
+    assert(!g.local_uart.used && g.stats.drops == 6);
+    c3_temperature(300, now);
+    assert(g.temp == 849 && g.temp > cfg_now.resume * 10 && g.temp < cfg_now.protect * 10);
+    boot(0);
+    assert(g.hot && c3_paused() && !g.cooling);
+    assert(g.stats.drops == 6 && g.stats.history[0] == HOT && g.stats.peak >= 850);
+    c3_temperature(300, now);
+    c3_input(C3_USB, (const uint8_t *)"old", 3, now);
+    run(10);
+    assert(!A.n && g.hot);
+    enter();
+    cmd(CLEAR, NULL, 0, 0);
+    c3_temperature(1320, now);
+    cool_samples(4750);
+    cmd(RESET, "\0", 1, 0);
+    assert(A.reboot && g.hot && g.cooling);
+    boot(0);
+    assert(g.hot && c3_paused() && !g.cooling && A.thermal_writes == 1);
+    int16_t peak = g.stats.peak;
+    assert(!g.stats.drops && !g.stats.history[0] && peak == 849);
+    c3_temperature(1320, now);
+    for (int i = 0; i < 20; ++i) {
+        run(C3_NTC_SAMPLE_MS);
+        c3_temperature_fault(now);
+    }
+    assert(g.hot && !g.cooling && g.sensor == IO_ERROR && g.temp == INT16_MIN);
+    assert(g.stats.errors == 20 && g.stats.peak == peak);
+    enter();
+    cmd(READ, NULL, 0, 0);
+    const uint8_t *status = A.data + 15 + CFG;
+    assert((status[12] & 12) == 12 && rd16(status + 14) == 0x8000);
+    leave();
+    c3_temperature(1320, now);
+    assert(!g.sensor && g.hot);
+    run(5000); // A sampling gap must not count as five seconds of cooling.
+    c3_temperature(1320, now);
+    cool_samples(4999);
+    assert(g.hot && c3_paused() && A.thermal_writes == 1);
+    cool_samples(1);
+    assert(!g.hot && !c3_paused() && !A.n && A.thermal_writes == 2);
+    c3_input(C3_USB, (const uint8_t *)"new", 3, now);
+    run(10);
+    assert(A.n == 3 && !memcmp(A.data, "new", 3));
+    boot(0);
+    assert(!c3_paused() && cfg_now.mode == 5 && g.stats.errors == 20);
+    puts("PASS hot latch across restart and CLEAR, invalid ADC, interrupted sampling and fresh traffic");
+}
+static void thermal_storage(void)
+{
+    fresh_pair();
+    online = 1;
+    enter();
+    A.fail_thermal = true;
+    c3_temperature(180, now);
+    assert(g.hot && g.thermal_pending && g.stats.history[0] == STORAGE);
+    cmd(RESET, "\0", 1, 0);
+    run(999 - 160);
+    assert(A.thermal_writes == 1 && c3_paused() && !A.reboot);
+    run(1);
+    assert(A.thermal_writes == 2 && !g.thermal_pending && A.reboot);
+    boot(0);
+    assert(g.hot && c3_paused());
+    factory();
+    boot(0);
+    assert(g.hot && c3_paused());
+    A.fail_thermal = true;
+    c3_temperature(1320, now);
+    cool_samples(5000);
+    assert(g.hot && c3_paused() && g.stats.history[0] == STORAGE);
+    boot(0);
+    assert(g.hot);
+    c3_temperature(1320, now);
+    cool_samples(5000);
+    assert(!c3_paused());
+    A.nv[C3_STORAGE_THERMAL][0] = 0x7f;
+    boot(0);
+    assert(g.hot && g.stats.history[0] == STORAGE);
+    A.nv_len[C3_STORAGE_THERMAL] = 2;
+    boot(0);
+    assert(g.hot && g.stats.history[0] == STORAGE);
+    puts("PASS hot latch write retry, factory reset, failed release and invalid storage");
+}
 static void check_binding(void)
 {
     for (unsigned i = 0; i < 2; i++) {
@@ -910,6 +1037,8 @@ int main(int argc, char **argv)
     usb_pairing();
     staggered_pairing();
     standalone();
+    thermal_reboot();
+    thermal_storage();
     choices();
     return 0;
 }

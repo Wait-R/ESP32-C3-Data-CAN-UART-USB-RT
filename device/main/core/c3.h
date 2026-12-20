@@ -19,6 +19,10 @@
 #define C3_USB 2
 /** @brief 端口编号：经典 CAN 总线（仅作为业务端点使用）。 */
 #define C3_CAN 3
+/** @brief 板载 NTC 采样周期，核心据此识别冷却期间的采样中断。 */
+#define C3_NTC_SAMPLE_MS 250U
+/** @brief 保留原有三个持久化块的编号，过温锁存独立于统计和用户配置。 */
+enum { C3_STORAGE_THERMAL = 3, C3_STORAGE_COUNT };
 
 /**
  * @brief 持久化的用户配置，对应有线协议中 52 字节的配置结构。
@@ -64,7 +68,8 @@ typedef struct {
  * 则中止对应的配置、配对或启动流程。
  */
 typedef struct {
-    /** @brief 读取持久化块；key 0=Settings，1=Stats，2=ChangeRecord。 */
+    /** @brief 读取持久化块；key 0=Settings，1=Stats，2=ChangeRecord，3=过温锁存。
+     *  仅锁存键不存在时返回成功及单字节 0，读取失败仍返回 false。 */
     bool (*load)(unsigned key, void *buf, size_t size);
     /** @brief 写入并提交持久化块；key 与读取相同。 */
     bool (*save)(unsigned key, const void *buf, size_t size);
@@ -160,6 +165,8 @@ void c3_key(bool down, uint32_t held_ms, uint32_t now);
  * @param now 当前毫秒时间戳。
  */
 void c3_temperature(int mv, uint32_t now);
+/** @brief ADC 读取或校准失败。作废本次温度，记录接口错误并中断冷却计时。 */
+void c3_temperature_fault(uint32_t now);
 /**
  * @brief 上报硬件或驱动层的丢弃与错误计数。
  * @param drops 本次新增丢弃数。

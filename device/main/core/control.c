@@ -212,10 +212,11 @@ static void radio_status(uint8_t *out)
 {
     unsigned active = g.radio_on ? g.active_rate : 0;
     unsigned target = (g.pair.trial || g.pair.provisional) ? 3 : g.rate;
+    bool retained = g.change.phase == STANDBY || g.change.phase == ACCEPTED;
     out[0] = active;
     out[1] = g.radio_on ? target : 0;
     out[2] = g.radio_on | (g.radio_fault << 1) | (g.fault << 2) |
-             ((active == 2 && target != 2) << 3) | (change_pending() << 4);
+             ((active == 2 && target != 2) << 3) | (change_pending() << 4) | (retained << 5);
     out[3] = cfg_now.radio;
 }
 
@@ -442,7 +443,7 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
                 break;
             }
             if (n == CFG) {
-                if (g.nv.bound && c.enc != cfg_now.enc) {
+                if ((g.nv.bound || g.change.phase == STANDBY) && c.enc != cfg_now.enc) {
                     code = 9;
                     break;
                 }

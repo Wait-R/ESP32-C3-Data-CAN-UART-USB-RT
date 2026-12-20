@@ -7,6 +7,7 @@
  * 本文件只做硬件读写和去抖/滤波，业务判断全部交给核心层的 c3_key() 和
  * c3_temperature()。
  */
+#ifndef C3_BOARD_TEST
 #include "platform.h"
 
 #include "driver/gpio.h"
@@ -85,6 +86,7 @@ void board_init(void)
     ESP_ERROR_CHECK(adc_oneshot_config_channel(adc, NTC, &chan));
     ESP_ERROR_CHECK(adc_cali_create_scheme_curve_fitting(&curve, &calibration));
 }
+#endif
 
 /**
  * @brief 采样 NTC 电压并上报核心。
@@ -99,7 +101,7 @@ static void sample_ntc(uint32_t now)
     int samples[9], raw, mv;
     for (int i = 0; i < 9; ++i) {
         if (adc_oneshot_read(adc, NTC, &raw) != ESP_OK) {
-            c3_fault(0, 1, now);
+            c3_temperature_fault(now);
             return;
         }
         int j = i;
@@ -116,7 +118,7 @@ static void sample_ntc(uint32_t now)
     } else if (raw <= 4) {
         mv = 0;
     } else if (adc_cali_raw_to_voltage(calibration, raw, &mv) != ESP_OK) {
-        c3_fault(0, 1, now);
+        c3_temperature_fault(now);
         return;
     }
     c3_temperature(mv, now);
@@ -134,7 +136,7 @@ void board_poll(uint32_t now)
 {
     static uint32_t last_sample, last_key, changed, pressed, reported;
     static bool sampled, raw, down;
-    if (!sampled || now - last_sample >= 250) {
+    if (!sampled || now - last_sample >= C3_NTC_SAMPLE_MS) {
         sampled = true;
         last_sample = now;
         sample_ntc(now);

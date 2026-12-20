@@ -26,6 +26,7 @@ export type RadioStatus = {
   wiredFault: boolean
   fallback: boolean
   pending: boolean
+  retained: boolean
 }
 export type Status = {
   mac: string

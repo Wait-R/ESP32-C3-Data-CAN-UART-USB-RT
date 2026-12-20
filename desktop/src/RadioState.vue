@@ -17,6 +17,7 @@ const saved = computed(() => radio.value?.saved ?? props.config?.radio)
       <span v-if="radio.wiredFault" class="warn">有线故障</span>
       <span v-if="radio.fallback" class="warn">已回退均衡</span>
       <span v-if="radio.pending" class="warn">变更待确认</span>
+      <span v-if="radio.retained" class="warn">保留记录，等待对端补确认</span>
     </template>
     <span v-else>实际档位未上报</span>
   </div>

@@ -68,17 +68,33 @@ bool change_stage(const Settings *before, const Settings *next, unsigned kind, b
     return true;
 }
 
+// The journal belongs to one link. Ordinary config and password writes can
+// legitimately be newer than its snapshots, even after a power cycle.
+static bool same_binding(const Settings *a, const Settings *b)
+{
+    return a->version == b->version && a->bound == b->bound && a->cfg.enc == b->cfg.enc &&
+           !memcmp(a->peer, b->peer, sizeof a->peer) && !memcmp(a->lmk, b->lmk, sizeof a->lmk);
+}
+
 void change_restore(void)
 {
     ChangeRecord r;
     if (!g.h->load(2, &r, sizeof r) || r.crc != checksum(&r, offsetof(ChangeRecord, crc)) ||
         !r.id || (r.kind != CHANGE_PAIR && r.kind != CHANGE_ENC))
         return;
-    // PREPARED + old config may be either side of an interrupted rollback.
-    // The participant must accept a late decision but must not vote again.
-    if (memcmp(&g.nv, &r.next, sizeof g.nv)) {
+    // A missing or invalid config falls back to defaults, not a saved identity.
+    if (g.nv.crc != checksum(&g.nv, offsetof(Settings, crc)))
+        return;
+    if (r.phase == ACCEPTED || r.phase == COMMITTED) {
+        if (!same_binding(&g.nv, &r.next))
+            return;
+        r.next = g.nv;
+    } else if (r.phase == STANDBY || memcmp(&g.nv, &r.next, sizeof g.nv)) {
+        // A reset between rollback writes can leave PREPARED on disk even
+        // after the participant resumes serving (and editing) the old link.
+        // Retain the decision without voting again on a later restart.
         if (r.leader || (r.phase != PREPARED && r.phase != STANDBY) ||
-            memcmp(&g.nv, &r.before, sizeof g.nv))
+            !same_binding(&g.nv, &r.before))
             return;
         r.phase = STANDBY;
     }
@@ -100,6 +116,52 @@ static bool set_phase(unsigned phase)
     r.phase = phase;
     if (phase == ACCEPTED || phase == COMMITTED)
         memset(&r.before, 0, sizeof r.before);
+    return write_record(&r);
+}
+
+// Preserve edits made while the participant was serving its old binding.
+// An encryption transaction can also contain new settings: apply its changes
+// only where the user has not since edited that field. Route and temperature
+// limits are groups so a merge cannot produce an invalid combination.
+static bool prepare_late_decision(void)
+{
+    ChangeRecord r = g.change;
+    const C3Config *before = &r.before.cfg;
+    const C3Config *now = &g.nv.cfg;
+    C3Config *next = &r.next.cfg;
+    if (memcmp(now->name, before->name, sizeof now->name))
+        memcpy(next->name, now->name, sizeof next->name);
+    if (now->mode != before->mode || now->usb_end != before->usb_end) {
+        next->mode = now->mode;
+        next->usb_end = now->usb_end;
+    }
+    if (now->warn != before->warn || now->protect != before->protect ||
+        now->resume != before->resume) {
+        next->warn = now->warn;
+        next->protect = now->protect;
+        next->resume = now->resume;
+    }
+#define KEEP_EDIT(field) if (now->field != before->field) next->field = now->field
+    KEEP_EDIT(bits);
+    KEEP_EDIT(stop);
+    KEEP_EDIT(parity);
+    KEEP_EDIT(listen);
+    KEEP_EDIT(packet);
+    KEEP_EDIT(radio);
+    KEEP_EDIT(reliable);
+    KEEP_EDIT(led);
+    KEEP_EDIT(baud);
+    KEEP_EDIT(can);
+    KEEP_EDIT(resistor);
+#undef KEEP_EDIT
+    r.next.locked = g.nv.locked;
+    memcpy(r.next.salt, g.nv.salt, sizeof r.next.salt);
+    memcpy(r.next.hash, g.nv.hash, sizeof r.next.hash);
+    r.next.crc = checksum(&r.next, offsetof(Settings, crc));
+    // Publish both updated snapshots before overwriting config. A reset or
+    // failed write can now roll back without reverting the user's edits.
+    r.before = g.nv;
+    r.phase = PREPARED;
     return write_record(&r);
 }
 
@@ -197,21 +259,28 @@ void change_receive(const uint8_t *mac, const uint8_t *data, unsigned n)
     } else if (phase == COMMITTED && r->phase == ACCEPTED) {
         if (set_phase(COMMITTED))
             g.change_send = false;
-    } else if (phase == ABORTED && r->phase == PREPARED) {
-        rollback(false);
+    } else if (phase == ABORTED) {
+        if (r->phase == PREPARED)
+            rollback(false);
+        else if (r->phase == STANDBY)
+            set_phase(ABORTED);
     } else if (phase == DECIDED) {
         if (r->phase == STANDBY) {
             // A short press may have just woken the M05/M06 radio. Permit
             // completion until an actual handshake with another peer begins.
-            if (memcmp(&g.nv, &r->before, sizeof g.nv) || g.pair.stage ||
-                (g.pair.seeking && (!g.standalone || r->kind != CHANGE_PAIR)))
+            if (!same_binding(&g.nv, &r->before) || g.pair.stage ||
+                (g.pair.seeking && !g.standalone))
                 return;
-            if (!set_phase(PREPARED))
+            if (!prepare_late_decision())
                 return;
             if (!persist(&r->next)) {
                 rollback(true);
                 return;
             }
+            // In local modes the short press woke RF for this replay. Do
+            // not continue looking for a different peer after accepting it.
+            if (g.standalone && g.pair.seeking)
+                memset(&g.pair, 0, sizeof g.pair);
             g.change_start = g.now;
             g.linked = g.synced = false;
         }

@@ -192,10 +192,13 @@ void pair_rx(const uint8_t *mac, unsigned k, const uint8_t *p, unsigned n)
         }
         if (a->stage)
             return;
-        if (!a->nonce) {
+        if (!a->nonce)
             a->nonce = g.h->random() | 1;
+        // The offer has to survive the new initiator's discovery window even
+        // if the previous attempt stopped just short of the passive timeout.
+        // An active search still expires 30 s after the local button press.
+        if (!a->seeking)
             a->since = g.now;
-        }
         memcpy(a->peer, mac, 6);
         a->other = rd32(p);
         send_stage(OFFER);

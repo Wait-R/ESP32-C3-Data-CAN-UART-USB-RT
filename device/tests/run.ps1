@@ -16,6 +16,11 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot 'nodes
 if ($LASTEXITCODE) { throw 'C test build failed' }
 & $bin
 if ($LASTEXITCODE) { throw 'Device tests failed' }
+$boardBin = Join-Path $build 'board-test.exe'
+gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot 'board_test.c') $files -o $boardBin
+if ($LASTEXITCODE) { throw 'Board ADC test build failed' }
+& $boardBin
+if ($LASTEXITCODE) { throw 'Board ADC tests failed' }
 $recoveryBin = Join-Path $build 'recovery-test.exe'
 gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot 'recovery.c') $files -o $recoveryBin
 if ($LASTEXITCODE) { throw 'Recovery test build failed' }

@@ -183,6 +183,7 @@ export function radioStatus(a: Uint8Array): RadioStatus[] {
       wiredFault: !!(flags & 4),
       fallback: !!(flags & 8),
       pending: !!(flags & 16),
+      retained: !!(flags & 32),
     })
   }
   return result

@@ -254,7 +254,7 @@ typedef struct {
     uint32_t now, boot, saved, changed, blink, traffic, light_at, last_data, hue, speed, key, test_led;
     uint8_t mac[6]; /**< 本机站点 MAC。 */
     uint8_t rgb[3]; /**< 最近一次 LED 试色 RGB。 */
-    uint8_t sensor; /**< NTC 故障事件码：0、OPEN_NTC 或 SHORT_NTC。 */
+    uint8_t sensor; /**< NTC 故障事件码：0、OPEN_NTC、SHORT_NTC 或 ADC 的 IO_ERROR。 */
     uint8_t port;   /**< 当前本端配置会话占用的端口；0 表示未配置。 */
     uint8_t rate;   /**< 当前无线档位 1/2/3（由 radio 配置或自动档选择）。 */
     /**
@@ -264,6 +264,8 @@ typedef struct {
      * 过温冷却起点。
      */
     uint32_t rx, tx, down_at, contact, last_host, guest_end, deadline, last_heart, last_rate, cool_at;
+    uint32_t cool_sample, thermal_retry_at; /**< 最近有效低温采样、下次过温锁存写入重试时间。 */
+    bool thermal_pending; /**< 过温停机已生效，等待写入独立的保护记录。 */
     int16_t temp; /**< 当前温度（0.1 ℃）；INT16_MIN 表示采样无效。 */
     int8_t rssi;  /**< 最近一帧对端无线信号强度（dBm）。 */
     /**

@@ -85,6 +85,180 @@ static void replay_tests(void)
     puts("PASS delayed commit and lost final receipt resume after both devices reboot");
 }
 
+static void participant_cmd(unsigned op, const void *data, unsigned n)
+{
+    pick(1);
+    B.n = 0;
+    unsigned len = frame(host, op, 37, data, n);
+    c3_input(C3_USB, host, len, now);
+    run(160);
+    assert(B.n >= 19 && B.data[9] == (op | 128) && !B.data[14]);
+    assert(rd32(B.data + B.n - 4) == checksum(B.data + 8, B.n - 12));
+}
+
+static void delay_change(bool encryption, bool accepted)
+{
+    ready();
+    drop_decision = !accepted;
+    drop_accepted = accepted;
+    if (encryption) {
+        uint8_t c[2 * CFG];
+        enter();
+        parameters(c);
+        c[33] = c[CFG + 33] = 0;
+        // The remote baud rate should survive, but the newer LED and
+        // temperature edits should win over this candidate.
+        wr32(c + CFG + 40, 57600);
+        c[CFG + 34] = 35;
+        c[CFG + 35] = 78;
+        c[CFG + 37] = 76;
+        A.n = 0;
+        unsigned n = frame(host, APPLY, 37, c, sizeof c);
+        c3_input(C3_USB, host, n, now);
+        run(1100);
+        assert(A.n == 19 && A.data[14] == 4);
+        leave();
+        run(2400);
+    } else {
+        renew();
+        run(34500);
+    }
+    assert(g.change.phase == DECIDED);
+    assert(B.node.change.phase == (accepted ? ACCEPTED : STANDBY));
+    disconnected = true;
+    run(2400);
+}
+
+static void edits_during_recovery(void)
+{
+    for (unsigned i = 0; i < 5; ++i) {
+        bool encryption = i == 2 || i == 3, accepted = i % 2;
+        delay_change(encryption, accepted);
+        participant_cmd(ENTER, key, sizeof key);
+        participant_cmd(RADIO_STATUS, NULL, 0);
+        assert(B.n == 23 && (B.data[17] & 0x30) == 0x20);
+        participant_cmd(READ, NULL, 0);
+        uint8_t c[CFG];
+        assert(B.n == 19 + SNAP);
+        memcpy(c, B.data + 15, CFG);
+        memcpy(c, "New name", 9);
+        c[34] = 23;
+        c[35] = 70;
+        c[37] = 65;
+        participant_cmd(APPLY, c, CFG);
+        participant_cmd(PASSWORD, "test", 4);
+        participant_cmd(LEAVE, NULL, 0);
+        Settings edited = B.node.nv;
+        assert(edited.cfg.led == 23 && edited.locked);
+        // Retry a late decision in place and a lost ACCEPTED after rebooting
+        // only the participant. Also exercise both restarts for encryption.
+        if (accepted || encryption) {
+            if (encryption)
+                boot(0);
+            boot(1);
+            run(200);
+            assert(B.node.change.phase == (accepted ? ACCEPTED : STANDBY));
+        }
+        drop_decision = drop_accepted = disconnected = false;
+        if (i == 4) {
+            // First replay without a reboot. A failed config write rolls back
+            // to the edited values, even if power fails before the next retry.
+            fail_config = 1;
+            for (int t = 0; t < 1500 && fail_config != -1; ++t)
+                run(1);
+            assert(fail_config == -1 && B.node.change.phase == STANDBY);
+            assert(!memcmp(&edited, &B.node.nv, sizeof edited));
+            boot(1);
+        }
+        run(4300);
+        for (int reboot = 0; reboot < 2; ++reboot) {
+            assert(g.change.phase == COMMITTED && B.node.change.phase == COMMITTED);
+            assert(g.synced && B.node.synced && !c3_paused());
+            assert(A.enc == !encryption && B.enc == A.enc);
+            assert(!memcmp(g.nv.lmk, B.node.nv.lmk, sizeof g.nv.lmk));
+            const Settings *s = &B.node.nv;
+            assert(s->locked && !memcmp(s->hash, edited.hash, sizeof s->hash));
+            assert(!memcmp(s->salt, edited.salt, sizeof s->salt));
+            assert(!strcmp(s->cfg.name, "New name") && s->cfg.led == 23);
+            assert(s->cfg.warn == 70 && s->cfg.resume == 65);
+            assert(s->cfg.baud == (encryption ? 57600u : 115200u));
+            B.n = 0;
+            input(0, "ABC");
+            run(100);
+            assert(B.n == 3 && !memcmp(B.data, "ABC", 3));
+            if (!reboot) {
+                boot(0);
+                boot(1);
+                run(3200);
+            }
+        }
+    }
+    puts("PASS late decisions and lost receipts retain newer edits, password, and staged fields");
+}
+
+static void receipt_ownership(void)
+{
+    delay_change(false, true);
+    drop_accepted = disconnected = false;
+    for (unsigned t = 0; t < 2000 && g.change.phase != COMMITTED; ++t)
+        run(1);
+    assert(g.change.phase == COMMITTED && B.node.change.phase == ACCEPTED);
+    disconnected = true; // the last COMMITTED has not gone out yet
+    run(2500);
+    enter();
+    cmd(READ, NULL, 0, 0);
+    uint8_t c[CFG];
+    memcpy(c, A.data + 15, CFG);
+    c[34] = 67;
+    cmd(APPLY, c, CFG, 0);
+    leave();
+    boot(0);
+    boot(1);
+    disconnected = false;
+    run(4200);
+    check_binding();
+    assert(g.nv.cfg.led == 67 && B.node.change.phase == COMMITTED);
+
+    delay_change(false, false);
+    participant_cmd(ENTER, key, sizeof key);
+    participant_cmd(UNPAIR, NULL, 0);
+    participant_cmd(LEAVE, NULL, 0);
+    boot(1);
+    drop_decision = disconnected = false;
+    run(3500);
+    assert(!B.node.nv.bound && !B.node.change.phase);
+    puts("PASS committed peer can confirm after an edit, explicit unbind discards old decisions");
+}
+
+static void passive_retry_window(void)
+{
+    // The old passive timer expired between OFFER and INVITE at 28.5/28.6 s.
+    for (unsigned delay = 28000; delay <= 29000; delay += 100)
+        for (unsigned i = 0; i < 2; ++i) {
+            fresh_pair();
+            pick(i);
+            assert(pair_start());
+            run(400);
+            boot(i);
+            // Both nodes are idle and unbound until the next local press.
+            now += delay - 401;
+            run(1);
+            pick(i);
+            assert(pair_start());
+            run(4200);
+            check_binding();
+        }
+    fresh_pair();
+    blackhole = OFFER;
+    renew();
+    run(29999);
+    assert(g.pair.seeking && B.node.pair.seeking);
+    run(1);
+    assert(!g.pair.seeking && !B.node.pair.seeking && !g.nv.bound && !B.node.nv.bound);
+    blackhole = 0;
+    puts("PASS repeat discovery 28.0-29.0 s in both MAC orders, active deadline stays at 30 s");
+}
+
 static void interrupted_rollback(void)
 {
     for (int reboot = 0; reboot < 2; ++reboot) {
@@ -107,8 +281,16 @@ static void interrupted_rollback(void)
             run(1);
         assert(fail_guard == -1 && B.node.change.phase == PREPARED);
         assert(!memcmp(B.node.nv.lmk, old.lmk, 16));
-        if (reboot)
+        if (reboot) {
             boot(1);
+            assert(g.change.phase == STANDBY);
+            C3Config edited = cfg_now;
+            edited.led = 23;
+            assert(save_config(&edited));
+            // The guard still says PREPARED because its rollback write failed.
+            boot(1);
+            assert(g.change.phase == STANDBY && cfg_now.led == 23);
+        }
         drop_decision = false;
         run(4400);
         check_binding();
@@ -117,6 +299,7 @@ static void interrupted_rollback(void)
         boot(1);
         run(3000);
         check_binding();
+        assert(B.node.nv.cfg.led == (reboot ? 23 : 20));
     }
     puts("PASS legacy no-journal boot, interrupted rollback, delayed decision before and after reboot");
 }
@@ -266,6 +449,9 @@ int main(void)
     setbuf(stdout,NULL);
     rollback_tests();
     replay_tests();
+    edits_during_recovery();
+    receipt_ownership();
+    passive_retry_window();
     interrupted_rollback();
     local_recovery();
     encryption_tests();

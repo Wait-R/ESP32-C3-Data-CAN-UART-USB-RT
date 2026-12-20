@@ -141,6 +141,22 @@ static void save_stats(void)
         event(STORAGE);
 }
 
+/** 保护独立于可清空的统计。写入停机标记失败时保持停机并定时重试。 */
+static bool save_thermal(bool hot)
+{
+    uint8_t value = hot;
+    if (g.h->save(C3_STORAGE_THERMAL, &value, sizeof value)) {
+        g.thermal_pending = false;
+        return true;
+    }
+    event(STORAGE);
+    if (hot) {
+        g.thermal_pending = true;
+        g.thermal_retry_at = g.now + 1000;
+    }
+    return false;
+}
+
 /**
  * @brief 清空统计、温度峰值和收发字节计数并立即保存。
  *
@@ -353,9 +369,31 @@ void c3_init(const C3Hal *hal, const uint8_t mac[6], uint32_t now)
         memset(&g.stats, 0, sizeof g.stats);
         g.stats.peak = INT16_MIN;
     }
+    // 在 apply_hw 可能启动 CAN 前恢复停机状态。旧版缺键由 HAL 映射为 0。
+    uint8_t thermal;
+    if (!hal->load(C3_STORAGE_THERMAL, &thermal, sizeof thermal) || thermal > 1) {
+        g.hot = true;
+        event(STORAGE);
+        save_thermal(true);
+    } else {
+        g.hot = thermal != 0;
+    }
     g.last_heart = g.blink = g.last_data = now - 2000;
     change_restore();
     apply_hw();
+}
+
+static void invalidate_temperature(unsigned failure)
+{
+    g.sensor = failure;
+    g.temp = INT16_MIN;
+    g.cooling = false;
+}
+
+void c3_temperature_fault(uint32_t now)
+{
+    c3_fault(0, 1, now);
+    invalidate_temperature(IO_ERROR);
 }
 
 /**
@@ -367,9 +405,8 @@ void c3_init(const C3Hal *hal, const uint8_t mac[6], uint32_t now)
  * (3300−mv)，1/T=1/298.15+ln(R/10000)/3380。
  *
  * 温度达到 warn 置告警，低于 warn−2 ℃ 才解除（2 ℃ 回差）；达到 protect
- * 进入过温保护、清队列并立即保存统计；在 protect 以下且降到 resume 后
- * 开始 5 秒计时，持续满足才恢复业务并清队列，期间回升到 resume 以上则
- * 重新计时。每达到新的最高温度都会标记统计待保存。
+ * 进入过温保护、清队列并立即保存锁存及统计。低于或等于 resume 持续 5 秒
+ * 后，成功保存解除状态才恢复业务。采样中断、失效或回温均重新计时。
  */
 void c3_temperature(int mv, uint32_t now)
 {
@@ -378,9 +415,7 @@ void c3_temperature(int mv, uint32_t now)
     if (failure) {
         if (g.sensor != failure)
             event(failure);
-        g.sensor = failure;
-        g.temp = INT16_MIN;
-        g.cooling = false;
+        invalidate_temperature(failure);
         return;
     }
     float resistance = (float)cfg_now.resistor * mv / (3300 - mv);
@@ -401,18 +436,24 @@ void c3_temperature(int mv, uint32_t now)
         g.hot = true;
         purge(true);
         event(HOT);
+        save_thermal(true);
         save_stats();
     }
     if (g.hot && g.temp <= cfg_now.resume * 10) {
-        if (!g.cooling) {
+        if (!g.cooling || age(g.cool_sample) >= 2 * C3_NTC_SAMPLE_MS) {
             g.cooling = true;
             g.cool_at = now;
         }
+        g.cool_sample = now;
         if (age(g.cool_at) >= 5000) {
-            g.hot = false;
             g.cooling = false;
+            // 写入失败则保持保护，下一段连续有效低温满 5 秒后再尝试。
+            if (!save_thermal(false))
+                return;
+            g.hot = false;
             purge(true);
             event(COOL);
+            save_stats();
         }
     } else
         g.cooling = false;
@@ -559,7 +600,9 @@ static void light(void)
 void c3_tick(uint32_t now)
 {
     g.now = now;
-    if (g.reboot && due(g.deadline)) {
+    if (g.thermal_pending && due(g.thermal_retry_at))
+        save_thermal(true);
+    if (g.reboot && due(g.deadline) && !g.thermal_pending) {
         g.h->reboot();
         return;
     }
