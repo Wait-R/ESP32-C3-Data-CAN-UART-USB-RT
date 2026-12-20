@@ -75,6 +75,7 @@ export type Session = {
   options: SerialOptions
   mode: 'data' | 'config' | 'test'
   sim: boolean
+  pausedBy?: string
   requiresConfig: boolean
   testNeedsApply: boolean
   config: Config | null

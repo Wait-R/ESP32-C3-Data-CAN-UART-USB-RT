@@ -12,7 +12,7 @@ const number = (id: number) => '0x' + id.toString(16).toUpperCase()
 const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: false })
 let timer: number
 function refresh() {
-  if (s.can.ready && !s.sim && s.mode === 'data' && s.state === 'open')
+  if (s.can.ready && !s.sim && !s.pausedBy && !s.requiresConfig && s.mode === 'data' && s.state === 'open')
     void queryCan(s).catch(() => { s.can.stale = true })
 }
 onMounted(() => {

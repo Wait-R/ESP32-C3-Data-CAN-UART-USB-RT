@@ -45,6 +45,7 @@ const fixture = await build({
       }
       const fail=window.failTx && args.data[9]===33
       const out=await window.c3pipe(args.path,args.data,fail)
+      if(window.loseReply===kind){window.loseReply=undefined;return}
       if(window.hideResult && args.data[9]===33)return
       if(kind===4 && window.onLeave){
         out[args.path==='COM41'?0:1].push(...window.onLeave)
@@ -127,6 +128,12 @@ try {
   assert.equal(initial.status.viaUSB, true)
   assert.equal(initial.peer.baud, 115200)
   assert.equal(initial.remote.mac, initial.status.peer)
+  await call('exit', a)
+  const beforeWrongPort=await page.evaluate(()=>window.writes)
+  await assert.rejects(call('send',a,[1]),/仅用于配置/)
+  assert.equal(await page.evaluate(()=>window.writes),beforeWrongPort)
+  await call('enter',a)
+  console.log('PASS M01 management-only native USB rejects business writes')
   await call(
     'setParams',
     a,
@@ -164,6 +171,14 @@ try {
   await call('send', b, payload)
   assert.deepEqual((await call('log', a)).at(-1).bytes, payload)
   console.log('PASS production desktop and C pair: USB packet <-> wireless <-> UART, two-end save')
+  await page.evaluate(()=>{window.loseReply=2})
+  await assert.rejects(call('enter',a),/超时/)
+  await call('exit',a)
+  assert.equal((await call('state',a)).requiresConfig,true)
+  await assert.rejects(call('send',a,payload),/重新确认/)
+  await call('enter',a)
+  await call('exit',a)
+  console.log('PASS missing first READ locks the route until confirmed')
   const second = await call('enter', b)
   assert.equal(second.status.viaUSB, false)
   assert.equal(second.config.bits, 7)
@@ -215,6 +230,27 @@ try {
   assert.equal(remoteView.recent[0].seq,remoteTicket)
   assert.deepEqual(remoteView.counters.slice(0,3),[1,1,0])
   console.log('PASS desktop M04 ticket and remote controller counters through both C nodes')
+  await call('enter',b)
+  assert.equal((await call('state',a)).pausedBy,b)
+  await assert.rejects(call('sendCan',a,frame),/暂停/)
+  await call('setParams',b,{mode:3,usbEnd:false},{mode:3,usbEnd:true,usb:'raw'})
+  await call('exit',b)
+  assert.equal((await call('state',a)).requiresConfig,true)
+  const revoked=await page.evaluate(()=>window.writes)
+  await call('queryCan',a)
+  await assert.rejects(call('sendCan',a,frame),/重新确认/)
+  assert.equal(await page.evaluate(()=>window.writes),revoked)
+  console.log('PASS M04 to M03 from B revokes stale CAN writes and stats on A')
+  await call('enter',a)
+  await page.evaluate(()=>{window.loseReply=4})
+  await assert.rejects(call('exit',a),/超时/)
+  const stopped=await page.evaluate(()=>window.writes)
+  const remoteRx=(await call('state',b)).rx
+  await page.waitForTimeout(3400)
+  await assert.rejects(call('send',a,payload),/重新确认/)
+  assert.equal(await page.evaluate(()=>window.writes),stopped)
+  assert.equal((await call('state',b)).rx,remoteRx)
+  console.log('PASS lost LEAVE reply stops polling and transparent UART contamination')
   await call('enter', a)
   await call('setParams', a, {mode:6,listen:false})
   const beforeLeave = (await call('state', a)).rx

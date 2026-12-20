@@ -39,6 +39,7 @@ export async function install() {
         tx: s.tx,
         test: s.test,
         requiresConfig: s.requiresConfig,
+        pausedBy: s.pausedBy,
         testNeedsApply: s.testNeedsApply,
       }
     }

@@ -82,11 +82,65 @@ function channel(s: Session) {
   return ch
 }
 const canMode = (c: Config | null) => c?.mode === 6 || (c?.mode === 4 && c.usbEnd)
+// Unknown ports remain usable as ordinary serial devices. Once identified, use
+// the same physical endpoint rules as ingest() in device/main/core/io.c.
+export function serialRouteBlock(s: Session) {
+  const c = s.config
+  if (!c) return ''
+  const usb = !!s.status?.viaUSB
+  if (canMode(c) && (s.sim || usb)) return '当前为 CAN 路径，请使用 CAN 助手'
+  if ([2, 4, 6].includes(c.mode)) return '当前为 CAN 路径，此端口仅用于配置'
+  if (!s.sim && ((c.mode === 1 && usb) || (c.mode === 3 && c.usbEnd !== usb)))
+    return '此端口仅用于配置，请改用当前路径的业务端口'
+  return ''
+}
 const packet = (s: Session) =>
   s.status?.viaUSB &&
   (canMode(s.config) ||
     (s.config?.usb === 'packet' &&
       ((s.config.mode === 3 && s.config.usbEnd) || s.config.mode === 5 || s.config.mode === 7)))
+
+function clearRoute(s: Session) {
+  s.requiresConfig = true
+  s.config = s.peer = null
+  s.status = s.remote = null
+}
+
+// A second tab may address the same board over UART, or its peer over USB.
+// A read-only visit should not force both ends to re-enter configuration in turn.
+function pauseRelated(s: Session, status: Status, config: Config, remote?: Status | null) {
+  if (s.sim) return
+  for (const other of sessions) {
+    if (other === s || other.sim || other.pausedBy || other.state !== 'open' ||
+        other.mode !== 'data' || !other.status || !other.config) continue
+    const same = other.status.mac === status.mac
+    const linked = other.status.mac === remote?.mac ||
+      (config.mode <= 4 && other.config.mode <= 4 &&
+        (status.peer === other.status.mac || other.status.peer === status.mac))
+    if (!same && !linked) continue
+    const ch = channel(other)
+    if (ch.pending) continue
+    other.pausedBy = s.path
+    ++ch.generation // Cancel queued operations and the remaining chunks of a partial write.
+    ch.can.stop(other.can)
+    log(other, s.path + ' 正在管理关联设备，业务暂停')
+  }
+}
+function revokeRelated(s: Session) {
+  for (const other of sessions) {
+    if (other.pausedBy !== s.path || other.requiresConfig) continue
+    clearRoute(other)
+    log(other, '关联设备配置可能已改变，请重新确认路径')
+  }
+}
+function releaseRelated(s: Session) {
+  for (const other of sessions) {
+    if (other.pausedBy !== s.path) continue
+    other.pausedBy = undefined
+    if (!other.requiresConfig && other.state === 'open' && canMode(other.config))
+      other.can.ready = hasReceipts(other)
+  }
+}
 
 function receive(s: Session, data: Uint8Array) {
   const ch = channel(s)
@@ -214,8 +268,10 @@ async function read(s: Session) {
   const generation = ch.generation
   const b = await request(s, op.read)
   if (!s.sim) {
+    if (b.length !== 140 && b.length !== 280) throw Error('状态长度异常')
     const local = snapshot(b)
     const peer = b.length >= 280 ? snapshot(b.slice(140)) : null
+    pauseRelated(s, local.status, local.config, peer?.status)
     await readRadio(s, local.status, peer?.status || null)
     if (ch.generation !== generation) throw Error('原串口会话已失效')
     s.config = local.config
@@ -227,6 +283,7 @@ async function read(s: Session) {
 }
 export function enter(s: Session, password = '') {
   return channel(s).serial(async () => {
+    if (s.pausedBy) throw Error(s.pausedBy + ' 正在管理关联设备')
     const p = utf.encode(password)
     if (p.length > 32) throw Error('密码最多 32 字节')
     const ch = channel(s)
@@ -234,6 +291,10 @@ export function enter(s: Session, password = '') {
     ch.line = new Uart7Decoder()
     await request(s, op.enter, concat(gate, p), password)
     ch.can.stop(s.can)
+    if (!s.sim) {
+      if (s.status && s.config) pauseRelated(s, s.status, s.config, s.remote)
+      clearRoute(s)
+    }
     s.mode = 'config'
     log(s, '进入配置，业务暂停')
     await read(s)
@@ -246,12 +307,22 @@ export function leave(s: Session) {
   return channel(s).serial(async () => {
     if (s.mode === 'data') return
     const generation = channel(s).generation
-    await request(s, op.leave)
+    try {
+      await request(s, op.leave)
+    } catch (e) {
+      // Firmware may have entered transparent mode before its reply was lost.
+      // Do not let a timer, queued request or close() put management bytes on the wire.
+      if (channel(s).generation === generation) invalidate(s)
+      log(s, '退出配置结果未知，已停止自动查询，请重新确认路径')
+      throw e
+    }
     await new Promise((r) => setTimeout(r, 160))
     if (channel(s).generation !== generation) throw Error('退出期间设备已断开')
     channel(s).resuming = false
     s.testNeedsApply = false
     s.mode = 'data'
+    releaseRelated(s)
+    if (s.requiresConfig) clearRoute(s)
     if (s.state === 'open' && !s.requiresConfig && canMode(s.config)) {
       s.can = newCanState()
       s.can.ready = hasReceipts(s)
@@ -283,7 +354,14 @@ export function leave(s: Session) {
   })
 }
 export function apply(s: Session, local: Config, peer?: Config) {
+  // Capture the input versions before waiting behind polls or another writer.
+  // A regular poll can replace the objects without changing the settings.
+  const revision = () => JSON.stringify([s.status?.mac, s.config, peer && s.remote?.mac, peer && s.peer])
+  const base = revision()
   return channel(s).serial(async () => {
+    if (s.state !== 'open' || s.mode !== 'config') throw Error('请先进入配置模式')
+    if (s.requiresConfig || !s.config || (peer && !s.peer) || revision() !== base)
+      throw Error('设备配置已更改或尚未确认，请重新读取后再保存')
     if (
       peer &&
       ((local.mode !== peer.mode && Math.min(local.mode, peer.mode) <= 4) ||
@@ -297,9 +375,11 @@ export function apply(s: Session, local: Config, peer?: Config) {
     const data = peer ? concat(pack(local), pack(peer)) : pack(local)
     // An APPLY timeout can leave either side changed. Do not resume an old route
     // until an explicit snapshot has succeeded in this configuration session.
-    if (s.state !== 'open' || s.mode !== 'config') throw Error('请先进入配置模式')
     if (needsApply) s.testNeedsApply = true
-    if (!s.sim) s.requiresConfig = true
+    if (!s.sim) {
+      s.requiresConfig = true
+      revokeRelated(s)
+    }
     await request(s, op.apply, data)
     log(s, peer ? '本端、对端均已保存' : '本端已保存，未修改对端')
     try {
@@ -311,6 +391,7 @@ export function apply(s: Session, local: Config, peer?: Config) {
 }
 function update(s: Session, k: number, b?: Uint8Array, password?: string) {
   return channel(s).serial(async () => {
+    if (k === op.pair || k === op.unpair) revokeRelated(s)
     await request(s, k, b, password)
     await read(s)
   })
@@ -325,11 +406,13 @@ export function setPassword(s: Session, password: string) {
 }
 export const reset = (s: Session, factory: boolean) =>
   channel(s).serial(async () => {
-    await request(s, op.reset, Uint8Array.of(+factory))
-    s.mode = 'data'
-    s.config = s.peer = null
-    s.status = s.remote = null
-    s.test = null
+    if (s.mode !== 'config') throw Error('请先进入配置模式')
+    try {
+      await request(s, op.reset, Uint8Array.of(+factory))
+    } finally {
+      invalidate(s)
+      if (s.sim) s.requiresConfig = false
+    }
   })
 export const ledTest = (s: Session, r: number, g: number, b: number) =>
   channel(s).serial(async () => {
@@ -376,7 +459,7 @@ export function stopTest(s: Session) {
 export function queryCan(s: Session) {
   const ch = channel(s)
   return ch.serial(async () => {
-    if (s.sim || s.state !== 'open' || s.mode !== 'data' || !s.can.ready || ch.can.query) return
+    if (s.sim || s.state !== 'open' || s.mode !== 'data' || s.pausedBy || s.requiresConfig || !s.can.ready || ch.can.query) return
     const seq = ch.can.next()
     ch.can.query = { seq, at: Date.now() }
     try {
@@ -391,13 +474,15 @@ export function queryCan(s: Session) {
 function transfer(s: Session, bytes: Uint8Array, f?: CanFrame) {
   return channel(s).serial(async () => {
     if (s.mode !== 'data' || s.state !== 'open') throw Error('当前无法发送业务数据')
+    if (s.pausedBy) throw Error(s.pausedBy + ' 正在管理关联设备，业务暂停')
     if (s.requiresConfig) throw Error('请进出配置重新确认路径')
-    if (!f && canMode(s.config)) throw Error('请使用 CAN 助手')
+    const blocked = !f && serialRouteBlock(s)
+    if (blocked) throw Error(blocked)
     if (
       f &&
       ((!s.sim && !s.status?.viaUSB) ||
         !canMode(s.config) ||
-        (s.config?.mode === 6 ? s.config.listen : s.peer?.listen !== false))
+        (s.config?.mode === 6 ? s.config.listen : s.peer?.mode !== 4 || s.peer.usbEnd || s.peer.listen))
     )
       throw Error('请从已配置的 USB 转 CAN 端口发送，并检查只监听开关')
     const ch = channel(s)
@@ -444,6 +529,9 @@ export const sendCan = (s: Session, f: CanFrame) => {
 
 function invalidate(s: Session) {
   const ch = channel(s)
+  revokeRelated(s)
+  releaseRelated(s)
+  s.pausedBy = undefined
   ch.generation++
   ch.can.stop(s.can)
   ch.resuming = false

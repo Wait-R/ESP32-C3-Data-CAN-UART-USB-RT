@@ -1,6 +1,6 @@
 import { reactive, ref, shallowReactive, markRaw, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { ports, sessions, send, sendCan, subscribe, type Session, type Config, type CanFrame } from './engine'
+import { ports, sessions, send, sendCan, serialRouteBlock, subscribe, type Session, type Config, type CanFrame } from './engine'
 import { Decoder } from './engine/codec'
 import { Capture, Samples, Integrity, concat, type Parser, type Dir } from './data'
 
@@ -20,23 +20,27 @@ export function ensure(value:number,min:number,max:number,field:string) {
   if (!Number.isInteger(value) || value<min || value>max) throw Error(field+' 应为 '+min+' 到 '+max+' 的整数')
 }
 export function canWrite(s:Session) {
-  return s.state==='open' && s.mode==='data' && !s.requiresConfig
+  return s.state==='open' && s.mode==='data' && !s.requiresConfig && !s.pausedBy
 }
 export function canBlock(s:Session) {
+  if (s.pausedBy) return s.pausedBy+' 正在管理关联设备，业务暂停'
   if (s.requiresConfig) return '请重新读取设备配置，确认 CAN 路径后退出配置'
   if (!canWrite(s)) return '需要打开串口并退出配置或测试'
   const c=s.config
   if (!c) return '请先进入配置，确认 USB 转 CAN 路径并退出配置'
   if (!s.sim&&!s.status?.viaUSB) return '请改用设备原生 USB 连接后操作 CAN'
-  if (c.mode===4 && c.usbEnd) return s.peer?.listen ? '对端 CAN 只监听' : s.peer ? '' : '未读取到对端参数'
+  if (c.mode===4 && c.usbEnd) {
+    if (s.peer?.mode!==4 || s.peer.usbEnd) return '请确认对端已配置为 M04 的 CAN 端'
+    return s.peer.listen ? '对端 CAN 只监听' : ''
+  }
   if (c.mode===6) return c.listen ? '本端 CAN 只监听' : ''
   return '请在 USB 端使用 M04 或 M06 路径'
 }
 export function serialBlock(s:Session) {
+  if (s.pausedBy) return s.pausedBy+' 正在管理关联设备，业务暂停'
   if (s.requiresConfig) return '请重新读取设备配置，确认串口路径后退出配置'
   if (!canWrite(s)) return '需要打开串口并退出配置或测试'
-  const c=s.config
-  return c?.mode===6 || (c?.mode===4 && c.usbEnd) ? '当前为 CAN 路径，请使用 CAN 助手' : ''
+  return serialRouteBlock(s)
 }
 export const toast=ref({message:'',error:false})
 let hide=0
@@ -88,7 +92,7 @@ function make(s:Session) {
     s, capture:markRaw(new Capture()), updated:0, tick:0, jobs:shallowReactive(new Map<string,Job>()),
     canCapture:markRaw(new Capture()), passiveDecoder:markRaw(new Decoder()),
     passiveCan:!s.sim && usb?.vid===0x303a && usb.pid===0x1001,
-    draft:null as {local:Config;peer:Config;peerMac?:string}|null,
+    draft:null as {local:Config;peer:Config;peerMac?:string;base:Config;peerBase:Config;conflicts:string[]}|null,
     last: {rx:s.rx,tx:s.tx,at:performance.now()}, rx:[0], tx:[0], samples:markRaw(new Samples()),
     parser:{type:'Uint16',little:true,offset:0,stride:2} as Parser, parsing:false,
     txHex:false, message:'', suffix:'', method:0, period:1000, commands:[''], rxHex:false,
@@ -224,20 +228,20 @@ export function observe() {
       at=data.indexOf(r.trigger[0],at+1)
     }
   })
-  const unwatch=watch(()=>sessions.map(s=>[s.path,s.mode,s.state,s.status] as const), (rows,prev)=>{
+  const unwatch=watch(()=>sessions.map(s=>[s.path,s.mode,s.state,s.status,canWrite(s)] as const), (rows,prev)=>{
     for (const [key,w] of active) {
       if(!sessions.some(s=>s.path===key)) { halt(w); active.delete(key) }
     }
     for (const s of sessions) {
       const w=work(s)
       if (!s.status) w.updated=0
-      if (s.mode==='data') w.draft=null
+      if (s.mode==='data' || !s.config) w.draft=null
       if (!canWrite(s)) {
         halt(w)
         w.passiveDecoder.reset()
       }
       if (s.status && prev?.find(item=>item[0]===s.path)?.[3]!==s.status) w.updated=Date.now()
-      if(w.jobs.has('压测') && !rows.some(([p,m,state])=>p===w.stress.target && m==='data' && state==='open')) halt(w,'压测')
+      if(w.jobs.has('压测') && !rows.some(([p,,,,ready])=>p===w.stress.target && ready)) halt(w,'压测')
     }
   },{immediate:true})
   const id=setInterval(()=>{

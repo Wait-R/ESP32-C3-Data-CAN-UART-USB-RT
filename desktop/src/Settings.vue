@@ -7,7 +7,8 @@ import { radios, canRates, modes, pad, save, run, pickFile, type Workspace } fro
 import SerialFields from './SerialFields.vue'
 const p=defineProps<{w:Workspace}>()
 const s=p.w.s
-if(!p.w.draft)p.w.draft={local:{...s.config!},peer:{...s.peer||defaultConfig()},peerMac:s.remote?.mac}
+if(!p.w.draft)p.w.draft={local:{...s.config!},peer:{...s.peer||defaultConfig()},peerMac:s.remote?.mac,
+  base:{...s.config!},peerBase:{...s.peer||defaultConfig()},conflicts:[]}
 const draft=p.w.draft
 const {local,peer}=draft
 const password=ref('')
@@ -21,11 +22,30 @@ const sides=computed(()=>[
   {id:'本端',mac:s.status?.mac,c:local,status:s.status},
   ...remote.value?[{id:'对端',mac:s.remote?.mac,c:peer,status:s.remote}]:[]
 ])
-watch(()=>s.remote?.mac,mac=>{
-  if(!mac||draft.peerMac===mac||!s.peer)return
-  Object.assign(peer,s.peer)
-  draft.peerMac=mac
-},{immediate:true})
+// A draft can survive tab changes. Merge snapshots field by field, even on remount.
+function merge(side:string,form:Config,base:Config,device:Config){
+  const clashes:string[]=[]
+  for(const key of Object.keys(device) as (keyof Config)[]){
+    if(form[key]===base[key]) Object.assign(form,{[key]:device[key]})
+    if(form[key]===device[key]) Object.assign(base,{[key]:device[key]})
+    else if(device[key]!==base[key]) clashes.push(side+' '+key)
+  }
+  return clashes
+}
+function syncDraft(){
+  if(!s.config)return
+  const conflicts=merge('本端',local,draft.base,s.config)
+  if(s.peer && s.remote?.mac){
+    if(draft.peerMac!==s.remote.mac){
+      Object.assign(peer,s.peer)
+      Object.assign(draft.peerBase,s.peer)
+      draft.peerMac=s.remote.mac
+    }
+    if(remote.value) conflicts.push(...merge('对端',peer,draft.peerBase,s.peer))
+  }
+  draft.conflicts=conflicts
+}
+watch([()=>s.config,()=>s.peer,()=>s.remote?.mac,remote],syncDraft,{immediate:true})
 watch([local,peer],()=>{result.value=''}, {flush:'sync'})
 const bus=computed(()=>local.mode%2?'UART1':'CAN')
 const ports=computed(()=>{
@@ -70,12 +90,15 @@ async function reload(){
     await query(s)
     Object.assign(local,s.config)
     if(s.peer)Object.assign(peer,s.peer)
+    syncDraft()
   },'已从设备读取配置')
 }
 function submit(){
   void action(async()=>{
-    const draft=files()
-    await apply(s,draft.local,draft.peer)
+    syncDraft()
+    if(draft.conflicts.length)throw Error('设备参数已变化，请重新读取后核对')
+    const params=files()
+    await apply(s,params.local,params.peer)
   },remote.value?'本端保存成功 · 对端保存成功':'本端保存成功 · 对端未修改')
 }
 function exportConfig(){
@@ -98,8 +121,9 @@ const confirmText=(name:string)=>arm.value===name?'再次点击确认'+name:name
       <label class="file"><Upload/>导入 JSON<input hidden type="file" accept=".json" @change="load"></label>
       <button @click="exportConfig"><Download/>导出 JSON</button>
       <div class="spacer"></div>
-      <button class="primary" :disabled="busy||s.state!=='open'" @click="submit"><Save/>{{remote?'应用并保存两端':'应用并保存本端'}}</button>
+      <button class="primary" :disabled="busy||draft.conflicts.length>0||s.state!=='open'" @click="submit"><Save/>{{remote?'应用并保存两端':'应用并保存本端'}}</button>
     </div>
+    <div v-if="draft.conflicts.length" role="alert" class="notice">设备和草稿同时修改了 {{draft.conflicts.join('、')}}。请导出草稿留存或点击“重新读取”获取设备参数，再核对后保存。</div>
     <div v-if="result" class="note success">{{result}}</div>
     <div v-if="s.requiresConfig" class="notice">请先重新读取配置，核对设备上已保存的参数。</div>
     <div v-else-if="s.testNeedsApply" class="notice">请退出配置，等待两端恢复后重新进入，再执行无线测试。</div>
