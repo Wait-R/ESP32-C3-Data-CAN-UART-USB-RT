@@ -1,3 +1,4 @@
+import {StressRun} from '../src/engine/stress.ts'
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {CanTracker, newCanState, hasReceipts} from '../src/engine/can.ts'
@@ -28,8 +29,9 @@ test('actual radio, fallback, retry and pending flags are per device, legacy fir
   assert.equal(hasRadioStatus('2.0.5'),false)
   assert.equal(hasRadioStatus('2.0.6'),true)
   const [a,b]=radioStatus(Uint8Array.of(2,3,9,3,0,1,23,0))
-  assert.deepEqual(a,{active:'balanced',target:'long',saved:'long',powered:true,retrying:false,wiredFault:false,fallback:true,pending:false,retained:false})
-  assert.deepEqual(b,{active:null,target:'fast',saved:'auto',powered:true,retrying:true,wiredFault:true,fallback:false,pending:true,retained:false})
+  assert.deepEqual(a,{active:'balanced',target:'long',saved:'long',powered:true,retrying:false,wiredFault:false,fallback:true,pending:false,retained:false,mismatch:false})
+  assert.deepEqual(b,{active:null,target:'fast',saved:'auto',powered:true,retrying:true,wiredFault:true,fallback:false,pending:true,retained:false,mismatch:false})
+  assert.ok(radioStatus(Uint8Array.of(1,1,65,0))[0].mismatch)
   const [recoverable]=radioStatus(Uint8Array.of(1,1,33,0))
   assert.ok(recoverable.retained && !recoverable.pending)
   assert.equal(radioStatus(Uint8Array.of(0,0,0,2))[0].powered,false)
@@ -223,4 +225,93 @@ test('7-bit UART integrity frames retain the full sequence across a byte boundar
     t.push(packet)
   }
   assert.equal(t.valid,4)
+})
+
+const serial={baud:115200,bits:8,parity:'none',stop:1}
+const usb={options:serial,config:{...serial,mode:3,usbEnd:true},status:{viaUSB:true},peer:{...serial,baud:9600}}
+const uart={path:'UART',options:serial}
+const runOptions={can:false,length:4096,period:10}
+
+test('M03 drains fragmented 4096 B at 9600 8N1 after stopping at 300 ms and freezes the final rate',()=>{
+  const run=new StressRun(usb,uart,runOptions,0)
+  const bytes=run.packet()
+  run.sent=1
+  run.receive(bytes.slice(0,288),300)
+  run.stop(300)
+  run.poll(1801)
+  const middle=run.snapshot(1801)
+  assert.deepEqual([middle.phase,middle.inFlight,middle.timedOut,middle.valid],['draining',1,0,0])
+  assert.equal(middle.drainLimitMs,5767)
+  for(let i=288;i<bytes.length;i+=96){
+    const end=Math.min(i+96,bytes.length)
+    run.receive(bytes.slice(i,end),end*1000/960)
+  }
+  const final=run.snapshot(10000)
+  assert.deepEqual([final.phase,final.receiver,final.inFlight,final.timedOut,final.valid],['complete','UART',0,0,1])
+  assert.equal(final.sendMs,300)
+  assert.equal(final.elapsedMs,4096*1000/960)
+  assert.equal(Math.round(final.bytesPerSecond),960)
+  run.receive(bytes,11000)
+  assert.deepEqual(run.snapshot(12000),final)
+})
+test('stress drain uses the slower endpoint, bounds the wait, and rejects late RX even before the next tick',()=>{
+  const slow={...uart,options:{...serial,baud:4800,parity:'even',stop:2}}
+  for(const [s,d] of [[usb,slow],[slow,usb]]){
+    const run=new StressRun(s,d,runOptions,0)
+    run.sent=2
+    run.stop(100)
+    assert.equal(run.snapshot(200).drainLimitMs,1500+2*4096*1000/400)
+  }
+  const run=new StressRun(usb,uart,runOptions,0)
+  run.sent=100
+  run.stop(300)
+  run.poll(60299)
+  assert.equal(run.receiving,true)
+  run.receive(run.packet(0),60301)
+  const result=run.snapshot(61000)
+  assert.deepEqual([result.phase,result.elapsedMs,result.valid,result.timedOut,result.inFlight],['timeout',60300,0,100,0])
+})
+test('damaged sequences, bad copies and timeouts are distinct, including a corrected retransmission',()=>{
+  for(const can of [true,false]){
+    const source=can?{...usb,config:{mode:6,can:20000}}:usb
+    const run=new StressRun(source,uart,{...runOptions,can,length:32},0)
+    run.sent=4
+    run.stop(50)
+    for(const n of [0,0,1,5]){
+      const bad=run.packet(n)
+      bad[bad.length-1]^=1
+      run.receive(bad,100)
+    }
+    run.receive(run.packet(1),200)
+    run.receive(run.packet(1),210)
+    run.receive(run.packet(2),220)
+    const m=run.snapshot(230)
+    assert.deepEqual([m.valid,m.damaged,m.corrupt,m.duplicate,m.inFlight,m.timedOut],[2,1,4,1,1,0])
+    if(can)assert.equal(m.drainLimitMs,1500+4*135/20)
+    // An export can precede the next timer tick.
+    const result=run.snapshot(10000)
+    assert.deepEqual([result.inFlight,result.timedOut,result.damaged],[0,1,1])
+  }
+})
+test('stop waits for the last write, permits synchronous loopback and distinguishes interrupted RX',()=>{
+  for(const early of [true,false]){
+    const run=new StressRun(usb,uart,runOptions,0)
+    run.writing=true
+    const bytes=run.packet()
+    run.stop(10)
+    if(early)run.receive(bytes,15)
+    assert.equal(run.receiving,true)
+    run.written(true,20)
+    if(!early)run.receive(bytes,4200)
+    const result=run.snapshot(5000)
+    assert.deepEqual([result.phase,result.sent,result.valid,result.elapsedMs],['complete',1,1,early?20:4200])
+  }
+  const run=new StressRun(usb,uart,runOptions,0)
+  run.sent=2
+  run.receive(run.packet(0),10)
+  run.stop(20)
+  run.interrupt(500)
+  run.receive(run.packet(1),1000)
+  const m=run.snapshot(5000)
+  assert.deepEqual([m.phase,m.interrupted,m.timedOut,m.elapsedMs],['interrupted',1,0,500])
 })

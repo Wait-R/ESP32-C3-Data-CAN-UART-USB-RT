@@ -27,6 +27,7 @@ export type RadioStatus = {
   fallback: boolean
   pending: boolean
   retained: boolean
+  mismatch: boolean
 }
 export type Status = {
   mac: string

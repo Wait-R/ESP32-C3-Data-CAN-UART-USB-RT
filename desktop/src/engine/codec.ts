@@ -184,6 +184,7 @@ export function radioStatus(a: Uint8Array): RadioStatus[] {
       fallback: !!(flags & 8),
       pending: !!(flags & 16),
       retained: !!(flags & 32),
+      mismatch: !!(flags & 64),
     })
   }
   return result

@@ -114,7 +114,7 @@ try {
   assert.equal(await page.evaluate(() => window.writes), 0)
   console.log('PASS native USB fragmented passive CAN, raw RX counted once, no probe or TX')
   const initial = await call('enter', a)
-  const modern=initial.status.fw==='2.0.6'
+  const modern=Number(initial.status.fw.split('.')[2])>=6
   if(process.env.C3_EXPECT_FW)assert.equal(initial.status.fw,process.env.C3_EXPECT_FW)
   if(modern){
     assert.ok(initial.status.radio.powered && initial.remote.radio.powered)
@@ -165,6 +165,11 @@ try {
   assert.equal(await page.evaluate(() => window.writes), before)
   console.log('PASS generic serial opt-in, fragments reset on toggle, no probe')
   await assert.rejects(call('state', undefined), /target/)
+  const prior=await page.evaluate(()=>window.writes)
+  for(const invalid of [[256], [1.5], [-1], [null], ['1'], [], '', 1])
+    await assert.rejects(call('send',a,invalid),/字节/)
+  assert.equal(await page.evaluate(()=>window.writes),prior)
+  console.log('PASS invalid byte arrays and empty sends produce no serial writes')
   const payload = [0, 1, 2, 3, 0x4c, 0x4c, 0x7f, 0x40, 0x50]
   await call('send', a, payload)
   assert.deepEqual((await call('log', b)).at(-1).bytes, payload)

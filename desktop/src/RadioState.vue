@@ -16,6 +16,7 @@ const saved = computed(() => radio.value?.saved ?? props.config?.radio)
       <span v-if="radio.retrying" class="warn">无线重试中</span>
       <span v-if="radio.wiredFault" class="warn">有线故障</span>
       <span v-if="radio.fallback" class="warn">已回退均衡</span>
+      <span v-if="radio.mismatch" class="warn">两端路径不匹配，请核对模式和 USB 方向</span>
       <span v-if="radio.pending" class="warn">变更待确认</span>
       <span v-if="radio.retained" class="warn">保留记录，等待对端补确认</span>
     </template>

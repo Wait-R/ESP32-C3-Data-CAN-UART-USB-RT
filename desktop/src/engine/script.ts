@@ -8,12 +8,12 @@ export async function install() {
   let selected = ''
   const traffic = new WeakMap<
     hub.Session,
-    { time: number; dir: string; bytes: number[]; frame?: hub.CanFrame }[]
+    { time: number; dir: string; bytes: number[]; length: number; truncated: boolean; frame?: hub.CanFrame }[]
   >()
   hub.subscribe((s, dir, b, frame) => {
     const a = traffic.get(s) || []
     if (!traffic.has(s)) traffic.set(s, a)
-    a.push({ time: Date.now(), dir, bytes: Array.from(b.subarray(0, 1024)), frame })
+    a.push({ time: Date.now(), dir, bytes: Array.from(b.subarray(0, 1024)), length: b.length, truncated: b.length > 1024, frame })
     if (a.length > 100) a.shift()
   })
   function target(path?: string) {
@@ -77,11 +77,16 @@ export async function install() {
       events: () => get().events,
       warnings: () => get().status?.history,
       log: () => traffic.get(get()) || [],
-      chart: () => (traffic.get(get()) || []).map((e) => [e.time, e.bytes.length, e.dir]),
+      chart: () => (traffic.get(get()) || []).map((e) => [e.time, e.length, e.dir]),
       pair: () => hub.pair(get()),
       unpair: () => hub.unpair(get()),
-      send: (data: string | number[]) =>
-        hub.send(get(), typeof data === 'string' ? utf.encode(data) : Uint8Array.from(data)),
+      send: (data: string | number[]) => {
+        if (typeof data === 'string' && data.length) return hub.send(get(), utf.encode(data))
+        if (!Array.isArray(data) || !data.length) throw Error('请输入非空字符串或字节数组')
+        for (const v of data)
+          if (!Number.isInteger(v) || v < 0 || v > 255) throw Error('每个字节必须是 0 到 255 的整数')
+        return hub.send(get(), Uint8Array.from(data))
+      },
       sendCan: (frame: hub.CanFrame) => hub.sendCan(get(), frame),
       canStatus: () => get().can,
       queryCan: () => hub.queryCan(get()),

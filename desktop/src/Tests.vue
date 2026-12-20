@@ -3,6 +3,7 @@ import { ref,computed } from 'vue'
 import { Activity, Play, Square, Radio, Cable, Download } from 'lucide-vue-next'
 import { sessions, startTest, stopTest, type Test } from './engine'
 import { stress, run, halt, save, canWrite, rate, type Workspace } from './work'
+import type { StressRun } from './engine/stress'
 import RadioState from './RadioState.vue'
 const p=defineProps<{w:Workspace}>()
 const w=p.w, s=w.s,t=w.stress
@@ -21,30 +22,35 @@ const metrics=computed(()=>{
     ['断线次数',m.disconnects],['重连用时',m.reconnect+' ms']
   ]
 })
-const stats=computed(()=>{
+const current=computed(()=>{
   void w.tick
-  const m=t.stats
-  if(!m)return []
-  const elapsed=(t.end||performance.now())-t.start
-  return [
-    ['发送包数',m.sent],['正确接收',m.valid],['未收到或损坏',Math.max(0,m.sent-m.valid)],
-    ['重复包',m.duplicate],['乱序包',m.reordered],['内容错误',m.corrupt],
-    ['接收有效速率',rate(m.valid*m.length*1000/Math.max(1,elapsed))],['测试时间',secs(elapsed)],['跳过字节',m.skipped],
-    ['接收中断后恢复',t.disconnects],['最近中断间隔',t.reconnection+' ms']
-  ]
+  return t.stats?.snapshot()
 })
+const receiving=computed(()=>current.value?.phase==='sending'||current.value?.phase==='draining')
+const phaseNames={sending:'发送中',draining:'等待在途数据',complete:'接收结束',timeout:'已超时',interrupted:'已中断'}
+function stats(m:ReturnType<StressRun['snapshot']>){
+  return [
+    ['发送包数',m.sent],['正确接收',m.valid],['在途包',m.inFlight],['超时未收',m.timedOut],
+    ['损坏包',m.damaged],['重复包',m.duplicate],['乱序包',m.reordered],['内容错误次数',m.corrupt],
+    ['接收有效速率',rate(m.bytesPerSecond)],['发送时间',secs(m.sendMs)],['测试时间',secs(m.elapsedMs)],
+    ['跳过字节',m.skipped],['接收中断后恢复',m.disconnects],['最近中断间隔',m.reconnection+' ms'],
+    ['接收状态',phaseNames[m.phase]],['中断未确认',m.interrupted],
+    ...(m.writing||m.writeFailed?[['末包写入',m.writeFailed?'失败':'未确认']]:[])
+  ]
+}
 async function start(){
   loading.value=true
   await run(()=>s.mode==='test'?stopTest(s):startTest(s,mode.value))
   loading.value=false
 }
 const radio=computed(()=>w.testTab==='无线链路')
-const results=computed(()=>radio.value?metrics.value:stats.value)
+const results=computed(()=>radio.value?metrics.value:current.value?stats(current.value):[])
 function report(){
+  const sample=radio.value?undefined:t.stats?.snapshot()
   void run(()=>save('C3Link-test-'+Date.now()+'.json',JSON.stringify({
-    time:new Date(),port:s.path,simulation:s.sim,type:radio.value?s.test?.kind:t.stats?.can?'CAN':'serial',
-    metrics:Object.fromEntries(results.value),wireless:radio.value?s.test:undefined,
-    receiver:radio.value?undefined:t.target
+    time:new Date(),port:s.path,simulation:s.sim,type:radio.value?s.test?.kind:sample?.can?'CAN':'serial',
+    metrics:Object.fromEntries(sample?stats(sample):metrics.value),wireless:radio.value?s.test:undefined,
+    receiver:sample?.receiver,stress:sample
   },null,2)))
 }
 </script>
@@ -75,21 +81,21 @@ function report(){
         <div class="notice">发送随机内容和递增序号。请使用专用测试链路，确保接收端能收到原始数据。选择同一端口时需有回环。</div>
         <div class="grid three">
           <label>发送端<input readonly :value="s.path"></label>
-          <label>接收端<select v-model="t.target" :disabled="t.receiving"><option v-for="d in sessions" :key="d.path" :value="d.path">{{d.path}}{{s===d?' · 回环':''}}</option></select></label>
-          <label>测试类型<select v-model="t.can" :disabled="t.receiving"><option :value="false">UART / USB 字节流</option><option :value="true">CAN 周期报文</option></select></label>
-          <label>间隔 <small>ms</small><input type="number" :min="t.can?1:0" v-model.number="t.period" :disabled="t.receiving"></label>
-          <label v-if="t.can">标准 ID <small>HEX</small><input v-model="t.id" :disabled="t.receiving"></label>
-          <label v-else>包长 <small>16 至 4096 B</small><input type="number" min="16" max="4096" v-model.number="t.length" :disabled="t.receiving"></label>
+          <label>接收端<select v-model="t.target" :disabled="receiving"><option v-for="d in sessions" :key="d.path" :value="d.path">{{d.path}}{{s===d?' · 回环':''}}</option></select></label>
+          <label>测试类型<select v-model="t.can" :disabled="receiving"><option :value="false">UART / USB 字节流</option><option :value="true">CAN 周期报文</option></select></label>
+          <label>间隔 <small>ms</small><input type="number" :min="t.can?1:0" v-model.number="t.period" :disabled="receiving"></label>
+          <label v-if="t.can">标准 ID <small>HEX</small><input v-model="t.id" :disabled="receiving"></label>
+          <label v-else>包长 <small>16 至 4096 B</small><input type="number" min="16" max="4096" v-model.number="t.length" :disabled="receiving"></label>
           <button v-if="w.jobs.has('压测')" class="danger end" @click="halt(w,'压测')"><Square/>停止压测</button>
-          <button v-else class="primary end" :disabled="!canWrite(s)||t.receiving" @click="run(()=>stress(w))"><Play/>{{t.receiving?'等待在途数据':'开始压测'}}</button>
+          <button v-else class="primary end" :disabled="!canWrite(s)||receiving" @click="run(()=>stress(w))"><Play/>{{receiving?'等待在途数据':'开始压测'}}</button>
         </div>
-        <small>启动会停止该端口的其他任务。相邻有效包间隔超过 1 秒且超过 5 个发送周期时计作一次接收中断，仅反映业务层现象。</small>
+        <small>启动会停止该端口的其他任务。停止后按在途包数和线速继续接收，最长 60 秒。相邻有效包间隔超过 1 秒、5 个发送周期和 5 个包的传输时间时记为一次中断。</small>
       </template>
     </section>
     <section class="panel">
       <div class="row between">
         <h2><Activity/>{{radio&&s.test?s.test.kind==='range'?'链路质量':'吞吐量':'测试结果'}}
-          <span class="badge good" v-if="radio?s.mode==='test':t.receiving"><i/>测试中</span>
+          <span class="badge good" v-if="radio?s.mode==='test':receiving"><i/>{{!radio && current?.phase==='draining'?'接收中':'测试中'}}</span>
         </h2>
         <button @click="report" :disabled="!results.length"><Download/>导出报告</button>
       </div>
@@ -97,7 +103,9 @@ function report(){
         <div v-for="row in results" :key="row[0]"><small>{{row[0]}}</small><strong class="mono">{{row[1]}}</strong></div>
       </div>
       <div v-else class="empty"><Activity/>启动测试后在此查看统计结果</div>
-      <small v-if="!radio&&t.stats">包长 {{t.stats.length}} B · {{t.stats.can?'CAN':t.stats.seven?'7 位兼容数据':'8 位数据'}}</small>
+      <small v-if="!radio && current">{{current.receiver}} · 包长 {{current.packetBytes}} B · {{current.can?'CAN':current.seven?'7 位兼容数据':'8 位数据'}}
+        <template v-if="current.drainLimitMs"> · 停发后接收 {{secs(current.drainMs)}} / 上限 {{secs(current.drainLimitMs)}}</template>
+      </small>
     </section>
   </div>
 </template>

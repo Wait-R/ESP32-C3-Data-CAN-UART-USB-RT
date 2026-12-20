@@ -127,8 +127,9 @@ static void remote_state(const uint8_t *p)
         if (!changed)
             purge(false);
     }
-    g.compatible = (p[17] & 127) == cfg_now.mode &&
-                   (cfg_now.mode < 3 || (p[17] >> 7) != cfg_now.usb_end) && !(p[16] & 15);
+    g.route_mismatch = !local() && ((p[17] & 127) != cfg_now.mode ||
+                                   (cfg_now.mode >= 3 && (p[17] >> 7) == cfg_now.usb_end));
+    g.compatible = !local() && !g.route_mismatch && !(p[16] & 15);
 }
 
 /**

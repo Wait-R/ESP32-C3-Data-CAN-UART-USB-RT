@@ -998,6 +998,79 @@ static int pipe_session(void)
     }
     return 0;
 }
+static void packet_recovery(void)
+{
+    uint8_t broken[1024], data[900] = {0}, valid[64];
+    for (int m = 5; m <= 6; m++) {
+        fresh_pair();
+        online = 1;
+        C3Config c = cfg_now;
+        c.mode = m;
+        c.packet = m == 5;
+        assert(save_config(&c));
+        boot(0);
+        unsigned n;
+        if (m == 5) {
+            frame(broken, BYTES, 1, data, sizeof data);
+            n = frame(valid, BYTES, 0, (const uint8_t *)"ok", 2);
+        } else {
+            uint8_t can[] = {0, 1, 1, 0, 0, 0, 0x42};
+            frame(broken, APPLY, 1, data, 104);
+            n = frame(valid, CAN_FRAME, 2, can, sizeof can);
+        }
+        c3_input(C3_USB, broken, 14, now);
+        c3_input(C3_USB, valid, n, now);
+        c3_input(C3_USB, valid, n, now);
+        run(110);
+        assert(g.stats.errors && (m == 5 ? A.n == 4 && !memcmp(A.data, "okok", 4) : A.count == 2));
+        if (m == 5) {
+            c3_input(C3_USB, broken, 14, now);
+            c3_input(C3_USB, valid, n, now);
+            now += 95;
+            c3_input(C3_USB, valid, n, now);
+            run(5);
+            assert(A.n == 8);
+            unsigned len = frame(broken, BYTES, 0, valid, n);
+            c3_input(C3_USB, broken, len, now);
+            run(110);
+            assert(A.n == 8 + n && !memcmp(A.data + 8, valid, n));
+        }
+    }
+    puts("PASS USB incomplete packet recovery, M05/M06, expired input, nested valid payload");
+}
+static void route_warning(void)
+{
+    fresh_pair();
+    join();
+    for (int m = 2; m <= 4; m++) {
+        for (int i = 0; i < 2; ++i) {
+            pick(i);
+            C3Config c = cfg_now;
+            c.mode = m == 2 && !i ? 1 : m;
+            c.usb_end = true;
+            assert(save_config(&c));
+            boot(i);
+        }
+        run(3200);
+        pick(0);
+        assert(g.synced && g.route_mismatch && B.node.route_mismatch && !g.compatible);
+        assert(A.rgb[0] && !A.rgb[1] && A.rgb[2] && B.rgb[0] && !B.rgb[1] && B.rgb[2]);
+        enter();
+        cmd(RADIO_STATUS, NULL, 0, 0);
+        assert(A.n == 27 && (A.data[17] & 64) && (A.data[21] & 64));
+        leave();
+    }
+    pick(1);
+    C3Config c = cfg_now;
+    c.usb_end = false;
+    assert(save_config(&c));
+    boot(1);
+    run(3400);
+    pick(0);
+    assert(g.synced && g.compatible && !g.route_mismatch && A.rgb[1] && !A.rgb[0] && !A.rgb[2]);
+    puts("PASS mismatched modes and USB directions, purple status, management, green recovery");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--pipe"))
@@ -1040,5 +1113,7 @@ int main(int argc, char **argv)
     thermal_reboot();
     thermal_storage();
     choices();
+    packet_recovery();
+    route_warning();
     return 0;
 }

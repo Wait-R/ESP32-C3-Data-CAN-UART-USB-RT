@@ -141,8 +141,10 @@ export class Integrity {
   private highest=-1
   private seen=new Map<number,Uint8Array>()
   sent=0
+  writing=false
   valid=0
   corrupt=0
+  damaged=0
   duplicate=0
   reordered=0
   skipped=0
@@ -171,15 +173,23 @@ export class Integrity {
     const n = this.seven
       ? bytes.subarray(4,9).reduce((acc,v,i)=>acc+(v*2**(i*7)),0)
       : new DataView(bytes.buffer,bytes.byteOffset).getUint32(this.can ? 0 : 4,true)
-    if (n>this.sent || !this.packet(n).every((b,i)=>b===bytes[i])) {
+    // A loopback may arrive before the host write promise resolves.
+    if (n>=this.sent+Number(this.writing)) {
       this.corrupt++
       return false
     }
-    const key=n>>>16, pos=(n&65535)>>>3, mask=1<<(n&7)
-    if (!this.seen.has(key)) this.seen.set(key,new Uint8Array(8192))
+    // Two bits per sequence. A valid retransmission supersedes a damaged copy.
+    const key=n>>>16, pos=(n&65535)>>>2, bad=1<<((n&3)*2), good=bad<<1
+    if (!this.seen.has(key)) this.seen.set(key,new Uint8Array(16384))
     const block = this.seen.get(key)!
-    if (block[pos] & mask) { this.duplicate++; return true }
-    block[pos]|=mask
+    if (!this.packet(n).every((b,i)=>b===bytes[i])) {
+      this.corrupt++
+      if (!(block[pos] & (good|bad))) { block[pos]|=bad; this.damaged++ }
+      return false
+    }
+    if (block[pos] & good) { this.duplicate++; return true }
+    if (block[pos] & bad) { block[pos]&=~bad; this.damaged-- }
+    block[pos]|=good
     if (n<this.highest) this.reordered++
     this.highest=Math.max(n,this.highest)
     this.valid++

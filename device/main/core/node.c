@@ -547,6 +547,8 @@ static void light(void)
     } else if (age(g.blink) < 600) {
         r = flash;
         v = r / 3;
+    } else if (!local() && g.linked && g.synced && g.route_mismatch) {
+        r = b = pulse; // Purple breathing: connected, but incompatible endpoints.
     } else if (age(g.last_data) < 300) {
         g.hue = (g.hue + 3 + (unsigned)(sqrtf((float)g.speed) * 0.20f)) % 1536;
         unsigned a = g.hue & 255;
@@ -580,7 +582,7 @@ static void light(void)
         r = v = b = 60;
     } else if (!g.nv.bound)
         r = (g.now / 700) % 2 ? 255 : 0;
-    else if (!g.linked || !g.synced)
+    else if (!g.linked || !g.synced || !g.compatible || c3_paused())
         r = pulse;
     else
         v = 255;

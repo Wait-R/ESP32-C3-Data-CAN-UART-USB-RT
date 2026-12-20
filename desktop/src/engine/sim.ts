@@ -30,6 +30,8 @@ function node(label: string, usbEnd: boolean) {
 const pair = [node('A', true), node('B', false)]
 let paired = true
 let owner = ''
+const powered = (c: Config) => c.mode !== 5 && c.mode !== 6
+const online = () => paired && pair.every(d => powered(d.config))
 const index = (s: Session) => (s.path === 'SIM-A' ? 0 : 1)
 export function releaseSim(s: Session) {
   if (owner === s.path) owner = ''
@@ -38,7 +40,10 @@ export function simDestination(s: Session, sessions: Session[], count: number) {
   if (owner) throw Error('模拟设备正在配置，两端业务暂停')
   const a = pair[index(s)]
   const local = a.config.mode >= 5
-  if (!paired && !local) throw Error('模拟设备未配对')
+  if (!local && !online()) throw Error('模拟设备未连接')
+  const b = pair[1 - index(s)].config
+  if (!local && (a.config.mode !== b.mode || (b.mode >= 3 && b.usbEnd === a.config.usbEnd)))
+    throw Error('两端路径不匹配')
   const to = (!local && sessions.find((d) => d.sim && s !== d && d.state === 'open')) || s
   a.status.rx += count
   pair[index(to)].status.tx += count
@@ -52,15 +57,16 @@ export function simulate(s: Session, k: number, b: Uint8Array, password?: string
     for (const d of pair) {
       d.status.uptime = Math.floor((now - start) / 1000)
       d.status.temp = Math.round(312 + 6 * Math.sin(now / 5000)) / 10
-      d.status.linked = paired
+      d.status.radioRunning = powered(d.config)
+      d.status.linked = online()
       d.status.password = !!d.pass
-      d.status.rssi = paired ? -50 + Math.round(3 * Math.sin(now / 1600)) : 0
+      d.status.rssi = online() ? -50 + Math.round(3 * Math.sin(now / 1600)) : 0
       d.status.peer = paired ? (d === a ? p : a).status.mac : ''
     }
     s.config = { ...a.config }
-    s.peer = paired ? { ...p.config } : null
+    s.peer = online() ? { ...p.config } : null
     s.status = structuredClone(a.status)
-    s.remote = paired ? structuredClone(p.status) : null
+    s.remote = online() ? structuredClone(p.status) : null
   }
   function record(text: string) {
     a.status.history.unshift('+' + Math.floor((now - start) / 1000) + ' s · ' + text)
@@ -78,13 +84,14 @@ export function simulate(s: Session, k: number, b: Uint8Array, password?: string
   if (owner !== s.path) throw Error('模拟配置会话已结束')
   switch (k) {
     case op.leave:
+      read()
       owner = ''
       break
     case op.read:
       read()
       break
     case op.apply:
-      if (b.length > 52 && !paired) throw Error('对端未连接')
+      if (b.length > 52 && !online()) throw Error('对端未连接')
       a.config = unpack(b)
       if (b.length > 52) p.config = unpack(b.slice(52))
       record('配置已更改')
@@ -120,7 +127,7 @@ export function simulate(s: Session, k: number, b: Uint8Array, password?: string
       owner = ''
       break
     case op.start:
-      if (!paired) throw Error('模拟设备未配对')
+      if (!online()) throw Error('无线已关闭或对端未连接')
       a.since = now
       break
     case op.test: {

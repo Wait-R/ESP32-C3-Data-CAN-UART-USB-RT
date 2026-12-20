@@ -2,7 +2,8 @@ import { reactive, ref, shallowReactive, markRaw, watch } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { ports, sessions, send, sendCan, serialRouteBlock, subscribe, type Session, type Config, type CanFrame } from './engine'
 import { Decoder } from './engine/codec'
-import { Capture, Samples, Integrity, concat, type Parser, type Dir } from './data'
+import { Capture, Samples, concat, type Parser, type Dir } from './data'
+import { StressRun } from './engine/stress'
 
 export const modes = ['未读取','无线串口','无线 CAN','USB 转远端串口','USB 转远端 CAN','本地 USB 转串口','本地 USB 转 CAN','本地回环']
 export const baudRates=[9600,14400,19200,38400,57600,115200,230400,460800,921600]
@@ -97,8 +98,7 @@ function make(s:Session) {
     parser:{type:'Uint16',little:true,offset:0,stride:2} as Parser, parsing:false,
     txHex:false, message:'', suffix:'', method:0, period:1000, commands:[''], rxHex:false,
     reply:{enabled:false, match:'', answer:'', delay:500, seen:0, tail:new Uint8Array() as Uint8Array, trigger:new Uint8Array() as Uint8Array, data:new Uint8Array() as Uint8Array},
-    frames:[newFrame()], stress:{target:s.path,can:false,id:'321',period:10,length:256,start:0,end:0,
-      stats:null as Integrity|null, receiving:false, disconnects:0, reconnection:0, lastRx:0},
+    frames:[newFrame()], stress:{target:s.path,can:false,id:'321',period:10,length:256,stats:null as StressRun|null},
     fileStatus:'', fileLimit:0, tool:'手动发送', testTab:'无线链路', traceDir:'rx' as Dir,
   })
 }
@@ -117,7 +117,7 @@ export function halt(w:Workspace,key?:string) {
     job.stop()
     w.jobs.delete(k)
   }
-  if (!key) { w.reply.enabled=false; finish(w) }
+  if (!key) w.reply.enabled=false
 }
 
 export function repeat(w:Workspace,key:string,step:(n:number,alive:()=>boolean)=>Promise<number|null>,end?:()=>void) {
@@ -145,12 +145,9 @@ export function repeat(w:Workspace,key:string,step:(n:number,alive:()=>boolean)=
   void next()
 }
 
-export function finish(w:Workspace) {
-  const t=w.stress
-  if(t.receiving) { t.end=performance.now(); t.receiving=false }
-}
 export function stress(w:Workspace) {
   const t=w.stress, s=w.s
+  if (t.stats?.receiving)throw Error('请等待本次压测结束')
   const dest=sessions.find(d=>d.path===t.target)
   if (!dest || !canWrite(dest))throw Error('请选择处于业务模式的接收串口')
   const check=t.can ? canBlock : serialBlock
@@ -161,20 +158,23 @@ export function stress(w:Workspace) {
     if (!/^[a-f\d]{1,3}$/i.test(t.id) || parseInt(t.id,16)>0x7ff)throw Error('标准 ID 应为 0 至 7FF')
   }else ensure(t.length,16,4096,'包长')
   halt(w)
-  const seven=[s,dest].some(d=>d.options.bits===7||d.config?.bits===7||d.peer?.bits===7)
-  const stats=markRaw(new Integrity(t.can ? 8 : t.length,t.can,seven))
-  Object.assign(t,{stats,receiving:true,start:performance.now(),end:0,lastRx:0,disconnects:0,reconnection:0})
+  const stats=t.stats=markRaw(new StressRun(s,dest,t))
   repeat(w,'压测',async () => {
     if(!canWrite(dest) || stats.sent>=0xffffffff) return null
     const bytes=stats.packet()
-    if (t.can) await sendCan(s,{id:parseInt(t.id,16),ext:false,rtr:false,dlc:8,data:Array.from(bytes)})
-    else await send(s,bytes)
-    stats.sent++
-    return t.period
+    stats.writing=true
+    try {
+      if (stats.can) await sendCan(s,{id:parseInt(t.id,16),ext:false,rtr:false,dlc:8,data:Array.from(bytes)})
+      else await send(s,bytes)
+      stats.written(true)
+    } catch(e) {
+      stats.written(false)
+      throw e
+    }
+    return stats.period
   },()=>{
-    // Continue observing the selected RX briefly for bytes already in flight.
-    t.end=performance.now()
-    setTimeout(()=>{if (stats===t.stats)t.receiving=false},1500)
+    stats.stop()
+    w.tick++
   })
 }
 
@@ -182,19 +182,11 @@ export function observe() {
   function measure(s:Session,bytes:Uint8Array,frame?:CanFrame){
     for(const other of active.values()){
       const t=other.stress
-      if(!t.receiving || !t.stats || t.target!==s.path)continue
-      const prev=t.stats.valid
-      if (t.can && frame && frame.id===parseInt(t.id,16) && !frame.ext && !frame.rtr)
-        t.stats.push(Uint8Array.from(frame.data))
-      if (!t.can && !frame)t.stats.push(bytes)
-      if (prev!==t.stats.valid){
-        const now=performance.now()
-        if (t.lastRx && now-t.lastRx>Math.max(1000,t.period*5)){
-          t.disconnects++
-          t.reconnection=Math.round(now-t.lastRx)
-        }
-        t.lastRx=now
-      }
+      const stats=t.stats
+      if(!stats?.receiving || stats.receiver!==s.path)continue
+      if (stats.can && frame && frame.id===parseInt(t.id,16) && !frame.ext && !frame.rtr)
+        stats.receive(Uint8Array.from(frame.data))
+      if (!stats.can && !frame)stats.receive(bytes)
     }
   }
   const off=subscribe((s,dir,bytes,frame)=>{
@@ -241,12 +233,17 @@ export function observe() {
         w.passiveDecoder.reset()
       }
       if (s.status && prev?.find(item=>item[0]===s.path)?.[3]!==s.status) w.updated=Date.now()
-      if(w.jobs.has('压测') && !rows.some(([p,,,,ready])=>p===w.stress.target && ready)) halt(w,'压测')
+      const stats=w.stress.stats
+      if(stats?.receiving && (!canWrite(s) || !rows.some(([p,,,,ready])=>p===stats.receiver && ready))){
+        halt(w,'压测')
+        stats.interrupt()
+      }
     }
   },{immediate:true})
   const id=setInterval(()=>{
     const now=performance.now()
     for(const w of active.values()){
+      w.stress.stats?.poll(now)
       w.tick++
       const elapsed=(now-w.last.at)/1000
       if(elapsed<0.95)continue

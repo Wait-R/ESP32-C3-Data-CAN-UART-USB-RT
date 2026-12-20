@@ -350,13 +350,20 @@ static void parse(unsigned port, Parser *p)
             c3_fault(0, 1, g.now);
             goto miss;
         }
+        // A data port accepts only ENTER or its active USB business protocol.
+        if (framed(port) && !g.host && b[9] != ENTER &&
+            (can_mode() ? (b[9] != CAN_FRAME && b[9] != CAN_STATS) : (b[9] != BYTES || len > PAYLOAD))) {
+            c3_fault(0, 1, g.now);
+            goto miss;
+        }
         if (len > 1024 || (low && len + 18 > sizeof tmp) || (b[9] == ENTER && (len < 16 || len > 48)))
             goto miss;
         if (n < len + 18)
             return;
         if (checksum(b + 8, len + 6) != rd32(b + 14 + len)) {
-            if (port == C3_USB && can_mode() && b[9] == CAN_FRAME) {
-                ++g.can_counts[CAN_INVALID];
+            if (framed(port)) {
+                if (can_mode() && b[9] == CAN_FRAME)
+                    ++g.can_counts[CAN_INVALID];
                 c3_fault(0, 1, g.now);
             }
             goto miss;
@@ -387,11 +394,38 @@ static void parse(unsigned port, Parser *p)
     }
 }
 
+// Search only expired USB packets. A nested header in a complete payload
+// belongs to the payload. Transparent input must be returned byte-for-byte.
+static void expire_parser(unsigned port, Parser *p)
+{
+    if (!p->n || age(p->stamp) < 90)
+        return;
+    if (!framed(port)) {
+        raw(port, p->data, p->n);
+        p->n = 0;
+        return;
+    }
+    c3_fault(0, 1, g.now);
+    for (unsigned i = 1; i + 18 <= p->n; ++i) {
+        const uint8_t *b = p->data + i;
+        if (memcmp(b, magic, sizeof magic))
+            continue;
+        unsigned len = rd16(b + 12);
+        if (len > 1024 || i + 18 + len > p->n || checksum(b + 8, len + 6) != rd32(b + 14 + len))
+            continue;
+        memmove(p->data, b, p->n - i);
+        p->n -= i;
+        parse(port, p);
+        i = 0; // Another incomplete candidate can precede a valid frame.
+    }
+    p->n = 0;
+}
+
 /**
  * @brief 向指定端口喂入原始字节并执行流式分帧。
  *
  * 仅接受 UART1/USB。缓存中已有未完成候选且最后一个字节距今达到 90 ms
- * 时，先把整个候选当作透明数据输出并清空。主循环中，解析器空闲时先用
+ * 时，透明口原样回退，封装口重新查找 CRC 有效帧。主循环中，解析器空闲时先用
  * memchr 查找帧起始字节（普通端口为 0xC3，七位 UART 为 0x4C），起始之前
  * 的字节直接作为透明流送出；找到后逐字节写入解析缓存、更新接收时间并
  * 调用 parse()；只有发现可能的帧起始字节后才进入解析缓存。
@@ -403,10 +437,7 @@ void c3_input(unsigned port, const uint8_t *b, size_t n, uint32_t now)
     g.now = now;
     Parser *p = &g.parser[port - 1];
     uint8_t sync = seven(port) ? 0x4c : magic[0];
-    if (p->n && age(p->stamp) >= 90) {
-        raw(port, p->data, p->n);
-        p->n = 0;
-    }
+    expire_parser(port, p);
     while (n) {
         if (!p->n) {
             const uint8_t *next = memchr(b, sync, n);
@@ -431,7 +462,7 @@ static void drain(OutputCursor *q, Block *slots, unsigned capacity);
 /**
  * @brief 推进有线输出、解析超时和管理应答写出。
  *
- * 先检查两个输入解析器：候选字节超过 90 ms 未补齐则回退为透明数据。
+ * 先检查两个输入解析器：候选字节超过 90 ms 未补齐则按端口回退或重新同步。
  * 有待写管理应答时只写应答，写完后清空；若距最近一条命令超过 1800 ms，
  * 即使未写完也放弃剩余应答，避免主机不再读取时阻塞业务。随后在业务暂停
  * 时直接返回。
@@ -444,13 +475,8 @@ static void drain(OutputCursor *q, Block *slots, unsigned capacity);
  */
 void wire_tick(void)
 {
-    for (unsigned i = 0; i < 2; i++) {
-        Parser *p = &g.parser[i];
-        if (p->n && age(p->stamp) >= 90) {
-            raw(i + 1, p->data, p->n);
-            p->n = 0;
-        }
-    }
+    for (unsigned i = 0; i < 2; i++)
+        expire_parser(i + 1, &g.parser[i]);
     if (g.answer_n) {
         g.offset += g.h->write(g.answer_port, g.answer + g.offset, g.answer_n - g.offset);
         if (g.offset == g.answer_n || age(g.last_cmd) > 1800)

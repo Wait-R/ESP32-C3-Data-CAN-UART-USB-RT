@@ -114,7 +114,7 @@ static void snapshot(uint8_t *p)
     wr16(p + 14, g.temp);
     wr16(p + 16, g.stats.peak);
     p[18] = 0x20;
-    p[19] = 6;
+    p[19] = 7;
     wr32(p + 20, age(g.boot) / 1000);
     wr32(p + 24, g.rx);
     wr32(p + 28, g.tx);
@@ -217,6 +217,8 @@ static void radio_status(uint8_t *out)
     out[1] = g.radio_on ? target : 0;
     out[2] = g.radio_on | (g.radio_fault << 1) | (g.fault << 2) |
              ((active == 2 && target != 2) << 3) | (change_pending() << 4) | (retained << 5);
+    if (!local() && g.linked && g.synced && g.route_mismatch)
+        out[2] |= 1u << 6;
     out[3] = cfg_now.radio;
 }
 

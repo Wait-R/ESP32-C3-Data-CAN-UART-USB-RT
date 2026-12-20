@@ -280,7 +280,7 @@ typedef struct {
      * 对端处于配置模式、待发 ACK、待答 PONG、UART1 七位模式、代次切换围栏、
      * 对端配置兼容。
      */
-    bool running_enc, busy, got_seq, peer_host, ack, active_test, uart7, fence, compatible;
+    bool running_enc, busy, got_seq, peer_host, ack, active_test, uart7, fence, compatible, route_mismatch;
     /** 已应用的 M05/M06 仅本机管理。保存新配置时仍须按旧模式完成双端退出。 */
     bool standalone, radio_on;
     uint32_t radio_sleep_at; /**< 本地模式下发送最后几帧退出或配对同步心跳的截止时间。 */
