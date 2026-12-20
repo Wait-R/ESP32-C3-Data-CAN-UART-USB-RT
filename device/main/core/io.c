@@ -109,7 +109,7 @@ void dequeue(bool drop)
     if (drop) {
         Block *d = &g.up[g.first];
         if (d->kind == CAN_FRAME || d->kind == CAN_TRACK)
-            ++g.can_counts[cfg_now.mode == 4 && cfg_now.usb_end ? CAN_TX_LOST : CAN_RX_LOST];
+            can_count(cfg_now.mode == 4 && cfg_now.usb_end ? CAN_TX_LOST : CAN_RX_LOST, 1);
         lost(d->kind == BYTES ? d->n : 1, OVERFLOW);
     }
     g.first = (g.first + 1) % UP;
@@ -284,7 +284,7 @@ void c3_can(const C3Can *f, uint32_t now)
     g.now = now;
     if (f->dlc > 8 || c3_paused())
         return;
-    ++g.can_counts[CAN_RECEIVED];
+    can_count(CAN_RECEIVED, 1);
     uint8_t body[14] = {f->ext | (f->rtr << 1), f->dlc};
     wr32(body + 2, f->id);
     if (!f->rtr)
@@ -346,7 +346,7 @@ static void parse(unsigned port, Parser *p)
         unsigned len = rd16(b + 12);
         if (port == C3_USB && can_mode() &&
             ((b[9] == CAN_FRAME && (len < 6 || len > 14)) || (b[9] == CAN_STATS && len))) {
-            ++g.can_counts[CAN_INVALID];
+            can_count(CAN_INVALID, 1);
             c3_fault(0, 1, g.now);
             goto miss;
         }
@@ -363,7 +363,7 @@ static void parse(unsigned port, Parser *p)
         if (checksum(b + 8, len + 6) != rd32(b + 14 + len)) {
             if (framed(port)) {
                 if (can_mode() && b[9] == CAN_FRAME)
-                    ++g.can_counts[CAN_INVALID];
+                    can_count(CAN_INVALID, 1);
                 c3_fault(0, 1, g.now);
             }
             goto miss;

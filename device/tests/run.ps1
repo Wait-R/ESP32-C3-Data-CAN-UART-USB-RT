@@ -16,6 +16,13 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot 'nodes
 if ($LASTEXITCODE) { throw 'C test build failed' }
 & $bin
 if ($LASTEXITCODE) { throw 'Device tests failed' }
+foreach ($test in 'journal_test','history_test') {
+    $testBin = Join-Path $build "$test.exe"
+    gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot "$test.c") $files -o $testBin
+    if ($LASTEXITCODE) { throw "$test build failed" }
+    & $testBin
+    if ($LASTEXITCODE) { throw "$test failed" }
+}
 $boardBin = Join-Path $build 'board-test.exe'
 gcc -std=c11 -O2 -Wall -Wextra -Werror "-I$core" (Join-Path $PSScriptRoot 'board_test.c') $files -o $boardBin
 if ($LASTEXITCODE) { throw 'Board ADC test build failed' }

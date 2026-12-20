@@ -59,7 +59,7 @@ static void bind_peer(void)
     g.pair.previous = g.nv;
     g.pair.provisional = true;
     g.nv = next;
-    g.linked = false;
+    g.linked = g.link_timed_out = false;
     g.guest = false;
     g.remote_hot = false;
     g.seen = 0;
@@ -85,7 +85,7 @@ void disconnect_peer(void)
     if (!change_reset() || !persist(&next))
         return;
     memset(&g.pair, 0, sizeof g.pair);
-    g.linked = g.guest = g.remote_hot = false;
+    g.linked = g.guest = g.remote_hot = g.link_timed_out = false;
     g.seen = 0;
     purge(true);
     configure_radio();

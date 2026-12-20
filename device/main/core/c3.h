@@ -8,6 +8,7 @@
  */
 #pragma once
 #include <stdint.h>
+#include "journal.h"
 #include <stddef.h>
 #include <stdbool.h>
 
@@ -101,6 +102,8 @@ typedef struct {
     bool (*radio_power)(bool enabled);
     /** 已由驱动接受的单播档位，未安装对端时返回 0。 */
     unsigned (*actual_rate)(void);
+    /** 原始循环日志。旧分区表没有两个对应分区时仅保留本次运行的寿命计数。 */
+    const JournalIO *diag, *trend;
 } C3Hal;
 
 /**

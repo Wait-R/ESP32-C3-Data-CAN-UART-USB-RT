@@ -177,8 +177,6 @@ void c3_receive(const uint8_t mac[6], const uint8_t *p, size_t n, int rssi, uint
     if (!g.nv.bound || memcmp(mac, g.nv.peer, 6) || k < HEART || k > PONG)
         return;
     if (!g.linked) {
-        if (g.stats.disconnects)
-            event(RECOVERED);
         if (g.test.kind && g.test.disconnects)
             g.test.reconnect = age(g.down_at);
         g.last_heart = g.now - 1000;
@@ -187,6 +185,10 @@ void c3_receive(const uint8_t mac[6], const uint8_t *p, size_t n, int rssi, uint
     g.contact = g.now;
     g.rssi = rssi;
     remote_state(p);
+    if (g.link_timed_out) {
+        g.link_timed_out = false;
+        event(RECOVERED);
+    }
     if (!g.synced)
         return;
     uint32_t seq = rd32(p + 12);
@@ -360,6 +362,7 @@ void radio_tick(void)
     if (!g.standalone && g.linked && age(g.contact) >= 1800) {
         g.linked = g.synced = false;
         g.down_at = g.now;
+        g.link_timed_out = true;
         g.stats.disconnects++;
         event(DISCONNECTED);
         if (g.test.kind)

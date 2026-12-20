@@ -39,6 +39,34 @@ $product = [Text.Encoding]::ASCII.GetString($app,80,32).Split([char]0)[0]
 if ($product -cne 'c3link' -or $actual -cne $fwVersion) {
     throw "Firmware mismatch: expected c3link $fwVersion, got $product $actual"
 }
+# 2.1 needs both diagnostic partitions. A valid older manifest can still describe
+# a 3 MiB application slot and silently disable all persistent history.
+if ($fwVersion.StartsWith('2.1.')) {
+    $table = [IO.File]::ReadAllBytes((Join-Path $dist 'firmware/partition-table.bin'))
+    $layout = @(
+        @('nvs',     1, 2,    0x009000, 0x006000),
+        @('phy_init',1, 1,    0x00f000, 0x001000),
+        @('factory', 0, 0,    0x010000, 0x200000),
+        @('trend',   1, 0x41, 0x210000, 0x100000),
+        @('store',   1, 2,    0x310000, 0x010000),
+        @('diag',    1, 0x40, 0x320000, 0x0e0000)
+    )
+    if ($app.Length -gt 0x200000 -or $table.Length -lt 32 * $layout.Count) {
+        throw 'Invalid diagnostic partition layout or application size'
+    }
+    $offset = 0
+    foreach ($part in $layout) {
+        if ([BitConverter]::ToUInt16($table,$offset) -ne 0x50aa -or
+            $table[$offset+2] -ne $part[1] -or $table[$offset+3] -ne $part[2] -or
+            [BitConverter]::ToUInt32($table,$offset+4) -ne $part[3] -or
+            [BitConverter]::ToUInt32($table,$offset+8) -ne $part[4] -or
+            [Text.Encoding]::ASCII.GetString($table,$offset+12,16).TrimEnd([char]0) -cne $part[0] -or
+            [BitConverter]::ToUInt32($table,$offset+28) -ne 0) {
+            throw "Invalid diagnostic partition layout at $($part[0])"
+        }
+        $offset += 32
+    }
+}
 $flash = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $dist 'firmware/FLASH.md') -TotalCount 1
 if (!$flash.StartsWith("# C3Link v$fwVersion ")) { throw 'Firmware guide version mismatch' }
 $desktop = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $root 'desktop/src-tauri/tauri.conf.json') | ConvertFrom-Json

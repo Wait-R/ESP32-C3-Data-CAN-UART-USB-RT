@@ -8,6 +8,7 @@
  */
 #pragma once
 #include "c3.h"
+#include "history.h"
 #include <string.h>
 
 /** @brief 有线管理命令码与业务块类型；应答帧的命令码为请求值 | 0x80。 */
@@ -27,6 +28,7 @@ enum {
     PING,      /**< 保活。 */
     TEST,      /**< 读取 44 字节测试报告。 */
     RADIO_STATUS, /**< 15，实际单播档、目标档、射频状态及已保存预设。 */
+    HISTORY, /**< 16，配置会话只读本端或对端诊断页。 */
     BYTES = 32, /**< 业务块：UART1/USB 原始字节流。 */
     CAN_FRAME,  /**< 33，经典 CAN 报文，USB 非零序号请求发送回执。 */
     CAN_RESULT, /**< 34，控制器结果。 */
@@ -38,7 +40,7 @@ enum {
     HEART = 1,  /**< 心跳，携带本端代号和已见对端代号。 */
     DATA,       /**< 业务负载：首字节为块类型，其后为数据。 */
     ACK,        /**< 确认收到指定序号的数据块。 */
-    REQUEST,    /**< 远端配置请求，首字节为 READ、APPLY 或 RADIO_STATUS。 */
+    REQUEST,    /**< 远端配置请求，首字节为 READ、APPLY、RADIO_STATUS 或 HISTORY。 */
     RESPONSE,   /**< 远端配置应答：操作码、结果码及可选数据。 */
     PROBE,      /**< 链路测试探测（32 或 900 字节零填充）。 */
     PONG,       /**< 测试应答，回显探测序号。 */
@@ -238,6 +240,7 @@ typedef struct {
 typedef struct {
     const C3Hal *h; /**< 平台回调表。 */
     Settings nv;    /**< 当前生效的配置、绑定和口令记录。 */
+    History history;
     Stats stats;    /**< 运行统计与事件历史。 */
     uint32_t event_second, event_mask;
     ChangeRecord change;
@@ -283,6 +286,7 @@ typedef struct {
     bool running_enc, busy, got_seq, peer_host, ack, active_test, uart7, fence, compatible, route_mismatch;
     /** 已应用的 M05/M06 仅本机管理。保存新配置时仍须按旧模式完成双端退出。 */
     bool standalone, radio_on;
+    bool link_timed_out; /**< 仅本次启动中确实断线后才报告恢复。 */
     uint32_t radio_sleep_at; /**< 本地模式下发送最后几帧退出或配对同步心跳的截止时间。 */
     /**
      * 链路代次与序号：本端代次、已见对端代次、下一个上行序号、
@@ -305,9 +309,9 @@ typedef struct {
     Parser parser[2]; /**< 输入解析缓存：0=UART1，1=USB。 */
     /**
      * 管理应答组装缓冲区（含 7 位编码膨胀）、待发远端配置请求
-     * （操作码+52 字节）、待发远端配置应答（操作码+结果码+快照）。
+     * （操作码+52 字节）、待发远端配置应答（操作码+结果码+快照或诊断页）。
      */
-    uint8_t answer[640], req[CFG + 5], reply[SNAP + 2];
+    uint8_t answer[640], req[CFG + 5], reply[HISTORY_PAGE + 2];
     /** 应答总字节数、已写出字节数、待发应答长度、待发请求长度、请求编号。 */
     uint16_t answer_n, offset, reply_n, req_n, req_id;
     uint8_t answer_port; /**< 管理应答写回的有线端口。 */

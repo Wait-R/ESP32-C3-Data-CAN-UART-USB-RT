@@ -10,6 +10,7 @@
 #include "platform.h"
 
 #include "esp_random.h"
+#include "esp_partition.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -135,8 +136,34 @@ static bool shared(const uint8_t pub[65], uint8_t secret[32])
                                     &written) == PSA_SUCCESS && written == 32;
 }
 
+// Reject partial/old partition tables. Never use absolute raw writes or format on failure.
+static bool flash_read(const void *ctx, uint32_t off, void *dst, size_t len)
+{
+    return esp_partition_read(ctx, off, dst, len) == ESP_OK;
+}
+
+static bool flash_write(const void *ctx, uint32_t off, const void *src, size_t len)
+{
+    return esp_partition_write(ctx, off, src, len) == ESP_OK;
+}
+
+static bool flash_erase(const void *ctx, uint32_t off)
+{
+    return esp_partition_erase_range(ctx, off, 4096) == ESP_OK;
+}
+
+static const JournalIO *find_log(JournalIO *io, const char *name, unsigned subtype,
+                                 uint32_t address, size_t length)
+{
+    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, subtype, name);
+    if (!p || p->address != address || p->size != length || p->encrypted)
+        return NULL;
+    *io = (JournalIO){.ctx = p, .read = flash_read, .write = flash_write, .erase = flash_erase};
+    return io;
+}
+
 /** @brief 核心层使用的平台回调表。 */
-static const C3Hal hal = {
+static C3Hal hal = {
     .load = load, .save = save, .digest = digest, .pubkey = public_key, .shared = shared,
     .apply = wired_apply, .write = wired_write, .can = wired_can, .flush = wired_flush,
     .radio = radio_configure, .send = radio_send, .led = board_led,
@@ -158,6 +185,9 @@ void app_main(void)
     uint8_t mac[6];
     board_init();
     init_storage();
+    static JournalIO diag, trend;
+    hal.diag = find_log(&diag, "diag", 0x40, 0x320000, JOURNAL_BYTES);
+    hal.trend = find_log(&trend, "trend", 0x41, 0x210000, JOURNAL_TREND_BYTES);
     wired_init();
     radio_init(mac);
     if (psa_crypto_init() != PSA_SUCCESS) {

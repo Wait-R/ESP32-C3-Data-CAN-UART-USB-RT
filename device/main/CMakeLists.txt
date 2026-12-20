@@ -7,5 +7,5 @@ idf_component_register(
     INCLUDE_DIRS "." "core"
     PRIV_REQUIRES esp_driver_gpio esp_driver_uart esp_driver_twai esp_driver_usb_serial_jtag
         esp_driver_rmt esp_timer esp_adc esp_wifi esp_event esp_netif nvs_flash
-        esp_hw_support esp_system mbedtls
+        esp_partition esp_hw_support esp_system mbedtls
 )

@@ -14,6 +14,9 @@ typedef struct {
     unsigned nv_len[C3_STORAGE_COUNT], size;
     bool fail_thermal;
     unsigned thermal_writes;
+    uint8_t diag[JOURNAL_BYTES], trend[JOURNAL_TREND_BYTES];
+    bool formatted, fail_history;
+    unsigned log_writes;
     uint8_t rgb[3];
     C3Can can;
     bool tx_pending, tx_fail;
@@ -172,8 +175,38 @@ static unsigned actual_rate(void)
 {
     return applied_rate[current];
 }
+static uint8_t *flash_region(const void *ctx, uint32_t off, size_t n)
+{
+    bool curve = ctx != NULL;
+    size_t size = curve ? sizeof me.trend : sizeof me.diag;
+    assert(off < size && n <= size - off);
+    return (curve ? me.trend : me.diag) + off;
+}
+static bool log_read(const void *ctx, uint32_t off, void *dst, size_t n)
+{
+    memcpy(dst, flash_region(ctx, off, n), n);
+    return true;
+}
+static bool log_write(const void *ctx, uint32_t off, const void *src, size_t n)
+{
+    uint8_t *dest = flash_region(ctx, off, n);
+    ++me.log_writes;
+    for (unsigned i = 0; i < n; ++i)
+        assert(dest[i] == 0xff);
+    memcpy(dest, src, me.fail_history ? n / 2 : n);
+    return !me.fail_history;
+}
+static bool log_erase(const void *ctx, uint32_t off)
+{
+    assert(!(off % 4096));
+    memset(flash_region(ctx, off, 4096), 0xff, 4096);
+    return true;
+}
+static const JournalIO log_io = {NULL, log_read, log_write, log_erase};
+static const JournalIO trend_io = {"trend", log_read, log_write, log_erase};
 static const C3Hal hal = {load,  save,  apply, radio,   send_air, wire, bus,
-                          flush, color, rng,   restart, digest,   pub,  secret, radio_power, actual_rate};
+                          flush, color, rng,   restart, digest,   pub,  secret, radio_power, actual_rate,
+                          &log_io, &trend_io};
 static void boot(unsigned i)
 {
     pick(i);
@@ -181,6 +214,11 @@ static void boot(unsigned i)
     me.size = me.n = me.count = 0;
     me.tx_pending = false;
     me.reboot = false;
+    if (!me.formatted) {
+        memset(me.diag, 0xff, sizeof me.diag);
+        memset(me.trend, 0xff, sizeof me.trend);
+        me.formatted = true;
+    }
     me.powered = me.bound = false;
     c3_init(&hal, mac, now);
 }

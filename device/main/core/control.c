@@ -76,7 +76,7 @@ static bool decode(C3Config *c, const uint8_t *p)
  * 本端 MAC(6)、绑定对端 MAC(6，未绑定为 0)、标志字节（bit0=链路已连接且
  * 同步，bit1=正在发现或握手，bit2=告警或 NTC 故障，bit3=过温，bit4=已设
  * 口令，bit5=当前配置主机端口为 USB）、RSSI（int8）、当前温度（小端 int16）、
- * 最高温度（小端 int16）、固件版本 0x20 与修订号、开机秒数、rx/tx 字节数、
+ * 最高温度（小端 int16）、固件版本 0x21 与修订号、开机秒数、rx/tx 字节数、
  * drops/retries/errors/disconnects 统计，最后是 40 字节事件历史。
  */
 static void snapshot(uint8_t *p)
@@ -113,9 +113,9 @@ static void snapshot(uint8_t *p)
     p[13] = g.rssi;
     wr16(p + 14, g.temp);
     wr16(p + 16, g.stats.peak);
-    p[18] = 0x20;
-    p[19] = 7;
-    wr32(p + 20, age(g.boot) / 1000);
+    p[18] = 0x21;
+    p[19] = 0;
+    wr32(p + 20, g.history.seconds + age(g.history.second_at) / 1000);
     wr32(p + 24, g.rx);
     wr32(p + 28, g.tx);
     wr32(p + 32, g.stats.drops);
@@ -265,6 +265,11 @@ void remote_req(uint32_t id, const uint8_t *p, unsigned n)
     } else if (p[0] == RADIO_STATUS && n == 1) {
         radio_status(g.reply + 2);
         g.reply_n += 4;
+    } else if (p[0] == HISTORY && n == 6) {
+        unsigned len = 0;
+        g.reply[1] = (g.pair.seeking || g.pair.stage || change_pending()) ? 6 :
+                     history_read(p[1], rd32(p + 2), g.reply + 2, &len);
+        g.reply_n += len;
     } else if (p[0] == APPLY && n == 1 + CFG + 4) {
         Settings next = g.nv;
         uint32_t tx = rd32(p + 1 + CFG);
@@ -309,6 +314,19 @@ void remote_reply(uint32_t id, const uint8_t *p, unsigned n)
         radio_status(buf);
         memcpy(buf + 4, p + 2, 4);
         respond(g.port, RADIO_STATUS, g.req_id, 0, buf, sizeof buf);
+    } else if (p[0] == HISTORY && g.req_n == 6) {
+        // Untrusted peer lengths must fit both the USB and expanded UART7 answer.
+        if (p[1]) {
+            if (n != 2)
+                return;
+        } else {
+            if (n < 10 || n > HISTORY_PAGE + 2 || p[2] != 1 || p[3] != g.req[1])
+                return;
+            if (p[3] == HIST_LIFE ? (p[4] != 1 || n != 10 + JOURNAL_LIFE_BYTES) :
+                (p[4] > 8 || n != 10u + p[4] * JOURNAL_RECORD_BYTES))
+                return;
+        }
+        respond(g.port, HISTORY, g.req_id, p[1], p + 2, n - 2);
     } else if (p[0] == APPLY && n == 2 && g.req_n == CFG + 5) {
         if (p[1]) {
             change_response(8);
@@ -383,7 +401,7 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
     if (g.answer_n || g.req_n || g.reboot)
         return;
     unsigned code = 0, len = 0;
-    uint8_t buf[SNAP] = {0};
+    uint8_t buf[HISTORY_PAGE] = {0};
     if (k == ENTER) {
         if (!enter_gate_matches(data, n))
             return;
@@ -416,6 +434,22 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
         code = 6;
     else {
         switch (k) {
+        case HISTORY:
+            if (n != 6 || data[0] > 1 || data[1] < HIST_EVENT || data[1] > HIST_LIFE ||
+                (data[1] == HIST_LIFE && rd32(data + 2))) {
+                code = 1;
+            } else if (!data[0]) {
+                code = history_read(data[1], rd32(data + 2), buf, &len);
+            } else if (g.standalone || !g.nv.bound || !g.linked || !g.synced) {
+                code = 4;
+            } else if (g.pair.seeking || g.pair.stage || change_pending()) {
+                code = 6;
+            } else {
+                g.last_host = g.now;
+                begin_rpc(k, id, data + 1, 5);
+                return;
+            }
+            break;
         case RADIO_STATUS:
             if (n) {
                 code = 1;
@@ -515,6 +549,7 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
         }
         case CLEAR:
             clear_stats();
+            history_event(HIST_CLEAR, 1);
             if (g.dirty)
                 code = 5;
             break;
@@ -528,6 +563,7 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
                 if (!g.reboot)
                     code = 5;
             } else {
+                history_event(HIST_RESTART, 1);
                 g.reboot = true;
                 g.deadline = g.now + 150;
             }
@@ -605,6 +641,8 @@ void control_tick(void)
             uint8_t status[4];
             radio_status(status);
             respond(g.port, RADIO_STATUS, g.req_id, 0, status, sizeof status);
+        } else if (g.req[0] == HISTORY) {
+            respond(g.port, HISTORY, g.req_id, 4, NULL, 0);
         } else {
             respond(g.port, APPLY, g.req_id, 4, NULL, 0);
             g.req_n = 0;

@@ -61,8 +61,11 @@ uint32_t checksum(const void *buf, size_t n)
  */
 void event(unsigned ev)
 {
+    // CAN 分类次数在 can_count() 记录，此处仅保留原短快照。
+    if (ev <= PAIR_TIMEOUT)
+        history_event(ev, 1);
     uint8_t *a = g.stats.history;
-    uint32_t seconds = age(g.boot) / 1000;
+    uint32_t seconds = g.history.seconds + age(g.history.second_at) / 1000;
     if (seconds != g.event_second) {
         g.event_second = seconds;
         g.event_mask = 0;
@@ -118,7 +121,7 @@ void c3_can_fault(C3CanFault kind, unsigned count, uint32_t now)
     static const uint8_t counter[] = {CAN_ACK_ERR, CAN_BIT_ERR, CAN_FORMAT_ERR, CAN_BUS_OFF,
                                       CAN_ARB, CAN_START_ERR, CAN_FAILED, CAN_OTHER_ERR};
     if ((unsigned)kind < sizeof counter)
-        g.can_counts[counter[kind]] += count;
+        can_count(counter[kind], count);
     if (kind == C3_CAN_TX_ERROR)
         g.stats.drops += count;
     else
@@ -165,6 +168,7 @@ static bool save_thermal(bool hot)
  */
 void clear_stats(void)
 {
+    history_clear();
     g.event_mask = 0;
     memset(g.can_counts, 0, sizeof g.can_counts);
     memset(&g.stats, 0, sizeof g.stats);
@@ -311,6 +315,7 @@ void apply_hw(void)
     bool was_standalone = g.standalone;
     g.standalone = cfg_now.mode == 5 || cfg_now.mode == 6;
     if (g.standalone) {
+        g.link_timed_out = false;
         g.radio_fault = false;
         if (!was_standalone) {
             // Allow several host=0 heartbeats to release a previously managed peer.
@@ -336,6 +341,7 @@ void factory(void)
 {
     if (!change_reset() || !persist(&defaults))
         return;
+    history_event(HIST_FACTORY, 1);
     clear_stats();
     purge(true);
     g.reboot = true;
@@ -369,6 +375,7 @@ void c3_init(const C3Hal *hal, const uint8_t mac[6], uint32_t now)
         memset(&g.stats, 0, sizeof g.stats);
         g.stats.peak = INT16_MIN;
     }
+    history_init();
     // 在 apply_hw 可能启动 CAN 前恢复停机状态。旧版缺键由 HAL 映射为 0。
     uint8_t thermal;
     if (!hal->load(C3_STORAGE_THERMAL, &thermal, sizeof thermal) || thermal > 1) {
@@ -379,12 +386,15 @@ void c3_init(const C3Hal *hal, const uint8_t mac[6], uint32_t now)
         g.hot = thermal != 0;
     }
     g.last_heart = g.blink = g.last_data = now - 2000;
+    history_event(HIST_BOOT, 1);
     change_restore();
     apply_hw();
 }
 
 static void invalidate_temperature(unsigned failure)
 {
+    if (!g.sensor)
+        history_ntc_fault();
     g.sensor = failure;
     g.temp = INT16_MIN;
     g.cooling = false;
@@ -392,8 +402,8 @@ static void invalidate_temperature(unsigned failure)
 
 void c3_temperature_fault(uint32_t now)
 {
-    c3_fault(0, 1, now);
     invalidate_temperature(IO_ERROR);
+    c3_fault(0, 1, now);
 }
 
 /**
@@ -413,15 +423,17 @@ void c3_temperature(int mv, uint32_t now)
     g.now = now;
     unsigned failure = mv <= 10 ? SHORT_NTC : mv >= 3280 ? OPEN_NTC : 0;
     if (failure) {
-        if (g.sensor != failure)
-            event(failure);
+        bool changed = g.sensor != failure;
         invalidate_temperature(failure);
+        if (changed)
+            event(failure);
         return;
     }
     float resistance = (float)cfg_now.resistor * mv / (3300 - mv);
     float t = 1.f / (1.f / 298.15f + logf(resistance / 10000.f) / 3380.f) - 273.15f;
     g.temp = (int16_t)lroundf(t * 10);
     g.sensor = 0;
+    history_temperature();
     if (g.temp > g.stats.peak) {
         g.stats.peak = g.temp;
         g.dirty = true;
@@ -605,6 +617,7 @@ void c3_tick(uint32_t now)
     if (g.thermal_pending && due(g.thermal_retry_at))
         save_thermal(true);
     if (g.reboot && due(g.deadline) && !g.thermal_pending) {
+        history_shutdown();
         g.h->reboot();
         return;
     }
@@ -620,6 +633,7 @@ void c3_tick(uint32_t now)
     wire_tick();
     radio_tick();
     light();
+    history_tick();
     if (g.dirty && (age(g.saved) > 60000 || (g.host && age(g.saved) > 10000)))
         save_stats();
 }

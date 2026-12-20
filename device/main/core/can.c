@@ -35,29 +35,30 @@ void c3_can_complete(int outcome, uint32_t now)
 {
     g.now = now;
     if (outcome > 0)
-        ++g.can_counts[CAN_OK];
+        can_count(CAN_OK, 1);
     else if (outcome < 0)
         c3_can_fault(C3_CAN_TX_ERROR, 1, now);
     else
-        ++g.can_counts[CAN_ABORTED];
+        can_count(CAN_ABORTED, 1);
     result(g.cq.active, outcome > 0 ? TX_OK : outcome < 0 ? TX_FAILED : TX_ABORTED);
     g.cq.active = 0;
 }
 
 void c3_can_rx_lost(unsigned count, uint32_t now)
 {
-    g.can_counts[CAN_RX_LOST] += count;
+    g.now = now;
+    can_count(CAN_RX_LOST, count);
     c3_fault(count, 1, now);
 }
 
 void c3_can_recovered(void)
 {
-    ++g.can_counts[CAN_RECOVERED];
+    can_count(CAN_RECOVERED, 1);
 }
 
 static void discard(bool tx, uint16_t ticket, unsigned status)
 {
-    ++g.can_counts[tx ? CAN_TX_LOST : CAN_RX_LOST];
+    can_count(tx ? CAN_TX_LOST : CAN_RX_LOST, 1);
     lost(1, status == TX_LISTEN ? IO_ERROR : OVERFLOW);
     result(ticket, status);
 }
@@ -128,7 +129,7 @@ void can_usb(uint8_t kind, uint16_t ticket, const uint8_t *body, unsigned n)
         return;
     }
     if (!valid_can(body, n)) {
-        ++g.can_counts[CAN_INVALID];
+        can_count(CAN_INVALID, 1);
         c3_fault(0, 1, g.now);
         return;
     }
@@ -230,7 +231,7 @@ void can_tick(void)
         if (!g.h->can(&f))
             break;
         q->active = e->ticket;
-        ++g.can_counts[CAN_SUBMITTED];
+        can_count(CAN_SUBMITTED, 1);
         sent(e->n);
         advance(&q->tx);
     }
