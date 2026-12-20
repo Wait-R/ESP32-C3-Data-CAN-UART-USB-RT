@@ -73,6 +73,7 @@ class StreamTests(unittest.TestCase):
                 self.assertNotIn(8, dev.commands)
 
     def test_m05_both_boards_and_coarse_timer(self):
+        self.a.preset(reliable=0)
         # Approximate an old Windows sleep quantum, including the final wait.
         with patch.object(self.clock, "sleep", side_effect=lambda n: Clock.sleep(self.clock, max(n, 1/64))):
             self.exercise()
@@ -80,6 +81,7 @@ class StreamTests(unittest.TestCase):
         for dev in (self.a, self.b):
             c = H.C3Config.from_bytes(dev.applies[0])
             self.assertEqual((c.mode, c.baud, c.packet, c.bits, c.stop, c.parity), (5, 921600, 0, 8, 1, 0))
+            self.assertEqual(c.reliable, 1)
 
     def test_m03_a_only_checks_actual_rate_twice(self):
         with patch.object(self.rig, "check_profiles", wraps=self.rig.check_profiles) as verify:
@@ -98,9 +100,12 @@ class StreamTests(unittest.TestCase):
         self.assertFalse(self.a.commands or self.b.commands)
 
     def test_corrupt_offset_and_rollback(self):
+        self.a.preset(reliable=0)
         self.a.fault = "corrupt"
         with self.assertRaisesRegex(RuntimeError, "字节偏移 900"):
             self.exercise()
+        self.assertEqual(H.C3Config.from_bytes(self.a.applies[0]).reliable, 1)
+        self.assertFalse(self.b.applies)
 
     def test_delayed_extra_byte(self):
         self.a.fault = "extra"

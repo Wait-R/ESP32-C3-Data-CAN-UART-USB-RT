@@ -998,6 +998,101 @@ static int pipe_session(void)
     }
     return 0;
 }
+// Bound simulated UART egress to the line rate. USB keeps its usual short writes.
+static unsigned allowance;
+static size_t speed_limit(unsigned port, const uint8_t *p, size_t n)
+{
+    if (port == C3_UART) {
+        if (n > allowance)
+            n = allowance;
+        allowance -= n;
+    }
+    return wire(port, p, n);
+}
+static void simulate_uart_path(unsigned mode, unsigned packet, unsigned reliable, unsigned bits)
+{
+    fresh_pair();
+    online = 1;
+    C3Config c = cfg_now;
+    c.mode = mode;
+    c.reliable = reliable;
+    c.packet = packet;
+    c.bits = bits;
+    c.baud = bits == 7 ? 9600 : 115200;
+    c.parity = bits == 7 ? 2 : 0;
+    c.stop = bits == 7 ? 2 : 1;
+    unsigned bit_ms = (1 + c.bits + !!c.parity + c.stop) * 1000;
+    assert(save_config(&c));
+    boot(0);
+    static C3Hal h;
+    h = hal;
+    h.write = speed_limit;
+    g.h = &h;
+    uint8_t sample[4096], uart[4096], sent[4400];
+    unsigned n = bits == 7 ? 129 : sizeof(sample);
+    for (unsigned i = 0; i < n; ++i)
+        sample[i] = (i * 61 + 5) % (1u << bits);
+    unsigned total = 0;
+    if (packet) {
+        for (unsigned i = 0; i < n; i += 900)
+            total += frame(sent + total, BYTES, 0, sample + i, n - i < 900 ? n - i : 900);
+    } else {
+        memcpy(sent, sample, n);
+        total = n;
+    }
+    enter();
+    cmd(READ, NULL, 0, 0);
+    unsigned rx = rd32(A.data + 15 + 52 + 24), tx = rd32(A.data + 15 + 52 + 28);
+    leave();
+    for (unsigned i = 0; i < 650; ++i) {
+        allowance = (i + 1) * c.baud / bit_ms - i * c.baud / bit_ms;
+        if (i * 128 < total)
+            c3_input(C3_USB, sent + i * 128, total - i * 128 < 128 ? total - i * 128 : 128, now);
+        run(1);
+    }
+    assert(!g.local_uart.used && !g.output.used);
+    if (!reliable) {
+        assert(A.n < n && A.n + g.stats.drops == n);
+        printf("M05 realtime UART=%u expired=%u\n", A.n, g.stats.drops);
+        return;
+    }
+    assert(A.n == n && !memcmp(A.data, sample, n) && !g.stats.drops);
+    if (mode == 5) {
+        assert(A.port == C3_UART);
+        // Feed the exact UART output back into the UART input, once.
+        memcpy(uart, A.data, A.n);
+        A.n = 0;
+        unsigned chunk = bits == 7 ? 8 : 64;
+        for (unsigned i = 0; i < n; i += chunk) {
+            c3_input(C3_UART, uart + i, n - i < chunk ? n - i : chunk, now);
+            run((chunk * bit_ms + c.baud - 1) / c.baud);
+        }
+        run(100);
+    }
+    assert(!g.local_uart.used && !g.output.used && !g.stats.drops);
+    assert(A.port == C3_USB);
+    if (packet) {
+        unsigned valid = 0;
+        for (unsigned off = 0; off < A.n;) {
+            assert(A.n - off >= 18 && A.data[off + 9] == BYTES && rd16(A.data + off + 10) == 0);
+            unsigned count = rd16(A.data + off + 12);
+            assert(count && count <= 900 && count + 18 <= A.n - off);
+            assert(rd32(A.data + off + 14 + count) == checksum(A.data + off + 8, count + 6));
+            assert(valid + count <= n && !memcmp(A.data + off + 14, sample + valid, count));
+            valid += count;
+            off += 18 + count;
+        }
+        assert(valid == n);
+    } else
+        assert(A.n == n && !memcmp(A.data, sample, n));
+    enter();
+    cmd(READ, NULL, 0, 0);
+    rx = rd32(A.data + 15 + 52 + 24) - rx;
+    tx = rd32(A.data + 15 + 52 + 28) - tx;
+    assert(rx == n * (mode == 5 ? 2 : 1) && tx == rx);
+    printf("M0%u reliable bits=%u packet=%u returned=%u rx=%u tx=%u\n", mode, bits, packet, n, rx, tx);
+}
+
 static void packet_recovery(void)
 {
     uint8_t broken[1024], data[900] = {0}, valid[64];
@@ -1115,5 +1210,11 @@ int main(int argc, char **argv)
     choices();
     packet_recovery();
     route_warning();
+    simulate_uart_path(5, 0, 0, 8);
+    simulate_uart_path(5, 0, 1, 8);
+    simulate_uart_path(5, 0, 1, 7);
+    simulate_uart_path(5, 1, 1, 8);
+    simulate_uart_path(7, 0, 1, 8);
+    puts("PASS M05 reliable and realtime, M05 vs M07 RX/TX totals and empty output queues");
     return 0;
 }

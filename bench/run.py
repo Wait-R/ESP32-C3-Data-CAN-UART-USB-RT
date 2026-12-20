@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 import re
 import struct
@@ -105,10 +105,20 @@ class Rig:
         self.current = []
         self.written = [set(), set()]
 
-    def read(self, i, *, paired=False):
+    def read(self, i, *, paired=False, report=None):
         deadline = time.monotonic() + 8
         while True:
             snaps = H.parse_snapshots(self.ports[i].command(H.CMD_READ))
+            if report:
+                # Keep the observed values even if identity or state validation fails.
+                s = snaps.local
+                original = self.baseline[i].cfg
+                diff = {f.name: [getattr(original, f.name), getattr(s.cfg, f.name)]
+                        for f in fields(original) if getattr(original, f.name) != getattr(s.cfg, f.name)}
+                self.log.info(report, side="AB"[i], mac=s.mac, peer=s.peer, firmware=s.fw,
+                              temp_c=s.temp, peak_c=s.max_temp, flags=s.flag_names,
+                              errors=s.errors, drops=s.drops, config_diff=diff,
+                              possibly_written=bool(self.written[i]))
             for j, snap in enumerate(snaps):
                 idx = i ^ j
                 check(snap.mac == self.macs[idx], f"{'AB'[idx]} 设备身份改变")
@@ -121,14 +131,24 @@ class Rig:
             check(time.monotonic() < deadline, "双端未恢复同步")
             time.sleep(0.25)
 
+    def rate_flags(self, label, flags):
+        # Only bit 5 is informational. Keep bit 4 (pending), bit 6 (mode
+        # mismatch), hardware faults and unknown bits in the strict check.
+        if flags & 0x20:
+            self.log.info("变更待补确认", side=label, rate_flags=flags)
+        return flags & ~0x20
+
     def check_local(self, i, snap):
         label = "AB"[i]
         check(snap.mode == 6 and snap.config_via_usb and snap.radio_on is False,
               f"{label} 请预先设为 M06，使用原生 USB，等待无线关闭后再试")
-        check(not (snap.hot or snap.temp_alarm or snap.pairing), f"{label} 温度或配对状态异常")
+        check(snap.temp is not None and not (snap.hot or snap.temp_alarm or snap.pairing),
+              f"{label} 温度或配对状态异常")
         if snap.fw_patch >= 6:
             status = self.ports[i].command(H.CMD_RATE)
-            check(status == bytes((0, 0, 0, snap.cfg.radio)),
+            check(len(status) == 4, f"{label} M06 无线状态长度异常 {status.hex(' ')}")
+            active, target, flags, saved = status
+            check((active, target, self.rate_flags(label, flags), saved) == (0, 0, 0, snap.cfg.radio),
                   f"{label} M06 无线状态、故障标志或预设异常 {status.hex(' ')}")
 
     def prepare(self, suite):
@@ -182,31 +202,33 @@ class Rig:
                     self.current[j] = c
                     if self.written[j]:
                         self.written[j] = {c}
+                return after.local
+            return before.local
 
     def restore(self):
         errors = []
         for i, port in enumerate(self.ports):
-            if not self.written[i]:
-                continue
             try:
                 # Recovery gets a fresh parser even when the last transfer was truncated.
                 recovery = H.Port(port.serial)
                 recovery.seq = port.seq
                 self.ports[i] = recovery
+                original = self.baseline[i]
+                if self.written[i]:
+                    with session(recovery):
+                        observed = self.read(i, report="恢复前快照").local
+                        if observed.cfg != original.cfg:
+                            check(observed.cfg in self.written[i], "检测到外部配置，跳过恢复")
+                            recovery.command(H.CMD_APPLY, original.raw[:52])
+                            check(self.read(i).local.raw[:52] == original.raw[:52], "恢复回读不一致")
                 with session(recovery):
-                    observed = self.read(i).local
-                    original = self.baseline[i]
-                    if observed.cfg != original.cfg:
-                        check(observed.cfg in self.written[i], "检测到外部配置，跳过恢复")
-                        recovery.command(H.CMD_APPLY, original.raw[:52])
-                        check(self.read(i).local.raw[:52] == original.raw[:52], "恢复回读不一致")
-                with session(recovery):
-                    active = self.read(i).local
-                    check(active.raw[:52] == original.raw[:52], "退出配置后回读不一致")
+                    active = self.read(i, report="结束快照").local
+                    check(active.raw[:52] == original.raw[:52], "结束配置与基线不符，保留外部配置")
                     self.check_local(i, active)
                 self.log.info(f"{'AB'[i]} 已确认原配置", temp_c=active.temp, radio_on=active.radio_on)
             except Exception as exc:
-                errors.append(f"{'AB'[i]} 恢复失败，{exc}")
+                action = "恢复" if self.written[i] else "结束复核"
+                errors.append(f"{'AB'[i]} {action}失败，{exc}")
         check(not errors, " / ".join(errors))
 
     def run(self, suite, seconds=10):
@@ -225,7 +247,8 @@ class Rig:
             self.log.fail("业务测试中断", error=f"{type(exc).__name__} {exc}")
             raise
         finally:
-            self.restore()
+            if suite != "check":
+                self.restore()
         self.log.pass_(suite)
 
     def counters(self):
@@ -293,7 +316,7 @@ class Rig:
         if all(s.fw_patch >= 6 for s in self.baseline):
             self.stats_burst()
         else:
-            self.log.skip("连续统计查询", "两端均需 2.0.6")
+            self.log.skip("连续统计查询", "两端均需 2.0.6 或更新的 2.0.x 固件")
         before = self.counters()
         for ext, ident, n in ((False, 0x111, 0), (False, 0x222, 4), (False, 2047, 8),
                               (True, 0x18FF0100, 0), (True, 0x1FFFFFFF, 1), (True, 0x18FF0200, 8)):
@@ -336,7 +359,8 @@ class Rig:
         check(len(data) == 8, "缺少远端的实际无线状态")
         applied = []
         for label, (active, target, flags, saved) in zip("AB", struct.iter_unpack("<4B", data)):
-            ok = saved == selected and active in (1, 2, 3) and target == active and flags == 1
+            ok = (self.rate_flags(label, flags) == 1 and saved == selected
+                  and active in (1, 2, 3) and target == active)
             check(ok and (selected == 0 or active == selected),
                   f"{label} 目标档位 {selected} 尚未生效，实际 {active}，"
                   f"尝试档 {target}，已保存 {saved}，标志 0x{flags:02X}")
@@ -400,20 +424,36 @@ class Rig:
         self.echo(a, packet=True)
         self.log.pass_("M03 封装闭环")
 
+    def uart_echo(self, i, cfg):
+        label = "AB"[i]
+        before = self.apply(i, cfg)
+        size = 129 if cfg.bits == 7 else 4096
+        self.echo(self.ports[i], bits=cfg.bits, packet=bool(cfg.packet), size=size)
+        with session(self.ports[i]):
+            after = self.read(i).local
+        check(after.cfg == cfg, f"{label} 回环期间配置改变")
+        # Each USB/UART leg counts its payload at ingest and drain. Management
+        # frames and packet headers don't count. A USB-only echo has just one leg.
+        expected = size * (2 if cfg.mode == 5 else 1)
+        rx = (after.rx - before.rx) & 0xffffffff
+        tx = (after.tx - before.tx) & 0xffffffff
+        check(rx == tx == expected,
+              f"{label} M0{cfg.mode} 回环路径异常，业务 RX/TX 增量 {rx}/{tx}，预期各 {expected}")
+        return rx, tx
+
     def uart_matrix(self):
-        for i, port in enumerate(self.ports):
+        for i in (0, 1):
             for baud, bits, parity, stop, packet in ((115200, 8, 0, 1, 0), (9600, 7, 2, 2, 0),
                                                     (230400, 8, 2, 1, 0), (460800, 8, 1, 1, 0),
                                                     (921600, 8, 0, 1, 0), (115200, 8, 0, 1, 1)):
-                cfg = replace(self.current[i], mode=5, packet=packet, baud=baud, bits=bits,
+                cfg = replace(self.current[i], mode=5, reliable=1, packet=packet, baud=baud, bits=bits,
                               parity=parity, stop=stop)
-                self.apply(i, cfg)
-                self.echo(port, bits=bits, packet=bool(packet), size=129 if bits == 7 else 4096)
+                rx, tx = self.uart_echo(i, cfg)
                 self.log.pass_("M05 回环", side="AB"[i], baud=baud, bits=bits, stop=stop,
-                               parity=parity, packet=packet)
-            self.apply(i, replace(self.current[i], mode=7, packet=0))
-            self.echo(port)
-            self.log.pass_("M07 USB 原路回环", side="AB"[i])
+                               parity=parity, packet=packet, reliable=cfg.reliable, rx=rx, tx=tx)
+            cfg = replace(self.current[i], mode=7, reliable=1, packet=0)
+            rx, tx = self.uart_echo(i, cfg)
+            self.log.pass_("M07 USB 原路回环", side="AB"[i], reliable=cfg.reliable, rx=rx, tx=tx)
 
 
 def main(argv=None):

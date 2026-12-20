@@ -23,6 +23,7 @@ class Clock:
         return self.now
 
     time = monotonic
+    perf_counter = monotonic
 
     def sleep(self, duration):
         self.now += duration
@@ -42,7 +43,11 @@ class Board:
         self.applies = []
         self.started = []
         self.stats = [33] * 16  # Historical counters intentionally nonzero.
+        self.payload_bytes = 0
         self.freeze = self.lost_reply = self.unplug = False
+
+    def preset(self, **changes):
+        self.cfg = self.initial = self.active = replace(self.cfg, **changes)
 
     @property
     def in_waiting(self):
@@ -56,7 +61,9 @@ class Board:
 
     def snapshot(self):
         flags = 0xE1 if self.active.mode == 3 else 0xA0
-        raw = bytearray(make_snapshot_raw(self.cfg, mac=self.mac, peer=self.other.mac, flags=flags))
+        raw = bytearray(make_snapshot_raw(self.cfg, mac=self.mac, peer=self.other.mac, flags=flags,
+                                          rx=(10 + self.payload_bytes) & 0xffffffff,
+                                          tx=(20 + self.payload_bytes) & 0xffffffff))
         raw[71] = 6
         return bytes(raw)
 
@@ -84,12 +91,16 @@ class Board:
             self.other.rx += H.encode_frame(33, 0, f.body)
         self.rx += H.encode_frame(34, f.seq, bytes([status]))
 
+    def echo(self, raw, payload_size):
+        self.rx += raw
+        self.payload_bytes += payload_size * (2 if self.active.mode == 5 else 1)
+        return len(raw)
+
     def write(self, raw):
         if self.unplug:
             raise OSError("simulated disconnect")
         if not raw.startswith(H.MAGIC):
-            self.rx += raw
-            return len(raw)
+            return self.echo(raw, len(raw))
         if len(raw) > 18 and raw[9] == H.TYPE_CAN_STATS:
             for offset in range(0, len(raw), 18):
                 self.write(raw[offset:offset+18])
@@ -99,8 +110,7 @@ class Board:
         self.commands.append(op)
         result = b""
         if op == 32:
-            self.rx += raw
-            return len(raw)
+            return self.echo(raw, len(f.body))
         if op == 33:
             self.can(f)
             return len(raw)
@@ -212,6 +222,60 @@ class RigTests(unittest.TestCase):
             self.rig.restore()
         self.assertEqual(len(self.b.applies), 1)
 
+    def test_unwritten_board_is_checked_even_if_peer_needs_recovery(self):
+        self.rig.prepare("can")
+        self.rig.apply(1, replace(self.b.cfg, can=500000))
+        replaced = bytearray(self.a.snapshot())
+        replaced[57] ^= 2
+        with patch.object(self.a, "snapshot", return_value=bytes(replaced)), \
+                self.assertRaisesRegex(R.CheckFailed, "A 结束复核失败.*身份"):
+            self.rig.restore()
+        self.assertFalse(self.a.applies)
+        self.assertEqual(len(self.b.applies), 2)
+        self.assert_restored()
+
+    def test_unwritten_boards_reject_invalid_temperature_and_alarm(self):
+        self.rig.prepare("can")
+        a, b = bytearray(self.a.snapshot()), bytearray(self.b.snapshot())
+        struct.pack_into("<h", a, 66, -32768)
+        b[64] |= 4
+        with patch.object(self.a, "snapshot", return_value=bytes(a)), \
+                patch.object(self.b, "snapshot", return_value=bytes(b)), \
+                self.assertRaisesRegex(R.CheckFailed, "A 结束复核失败.*温度.*B 结束复核失败.*温度"):
+            self.rig.restore()
+        self.assertFalse(self.a.applies or self.b.applies)
+        self.assert_restored()
+
+    def test_unwritten_board_rechecks_rate(self):
+        self.rig.prepare("can")
+        with patch.object(self.a, "rate", return_value=bytes([0, 0, 16, 0])), \
+                self.assertRaisesRegex(R.CheckFailed, "A 结束复核失败.*无线状态"):
+            self.rig.restore()
+        self.assertFalse(self.a.applies or self.b.applies)
+        self.assert_restored()
+
+    def test_retained_confirmation_is_logged_for_local_and_wireless(self):
+        with patch.object(self.a, "rate", return_value=bytes([0, 0, 0x20, 0])):
+            self.rig.run("check")
+        status = bytes([1, 1, 1, 1, 1, 1, 0x21, 1])
+        with patch.object(self.rig.ports[0], "command", return_value=status):
+            self.assertEqual(self.rig.check_profiles(1), [H.RADIO_NAMES[1]] * 2)
+        notices = [r.fields for r in self.rig.log.records if r.name == "变更待补确认"]
+        self.assertEqual([(r["side"], r["rate_flags"]) for r in notices], [("A", 0x20), ("B", 0x21)])
+
+    def test_retained_confirmation_does_not_relax_other_rate_checks(self):
+        self.rig.prepare("can")
+        for extra in (2, 4, 8, 16, 64, 128):
+            with self.subTest(extra=extra):
+                status = bytes([0, 0, 0x20 | extra, 0])
+                with patch.object(self.rig.ports[0], "command", return_value=status), \
+                        self.assertRaises(R.CheckFailed):
+                    self.rig.check_local(0, self.rig.baseline[0])
+                status = bytes([1, 1, 1, 1, 1, 1, 0x21 | extra, 1])
+                with patch.object(self.rig.ports[0], "command", return_value=status), \
+                        self.assertRaises(R.CheckFailed):
+                    self.rig.check_profiles(1)
+
     def test_swapped_wrong_or_duplicate_can_delivery_rejected(self):
         self.rig.prepare("can")
         tx = H.CanFrame(0x123, b"Hi")
@@ -234,9 +298,29 @@ class RigTests(unittest.TestCase):
         self.assertEqual(self.b.stats[5] - 33, 1)
 
     def test_all_uart_paths(self):
+        self.a.preset(reliable=0)
+        self.b.payload_bytes = 0xfffffff0  # Exercise wraparound on both counters.
         self.rig.run("uart")
         self.assert_restored()
-        self.assertEqual(len(self.a.applies), 8)
+        for board in (self.a, self.b):
+            settings = [H.C3Config.from_bytes(data) for data in board.applies[:-1]]
+            self.assertEqual([c.mode for c in settings], [5] * 6 + [7])
+            self.assertTrue(all(c.reliable == 1 for c in settings))
+
+    def test_uart_rejects_identical_echo_over_wrong_path(self):
+        echo = self.a.echo
+        for mode in (5, 7):
+            with self.subTest(mode=mode):
+                def wrong_path(raw, n):
+                    if self.a.active.mode == mode:
+                        self.a.payload_bytes += n if mode == 7 else -n
+                    return echo(raw, n)
+
+                rig = R.Rig([H.Port(self.a), H.Port(self.b)], MAC, H.Results())
+                with patch.object(self.a, "echo", side_effect=wrong_path), \
+                        self.assertRaisesRegex(R.CheckFailed, f"M0{mode} 回环路径异常"):
+                    rig.run("uart")
+                self.assert_restored()
 
     def test_radio_reenter_and_active_on_both_sides(self):
         self.rig.run("radio")

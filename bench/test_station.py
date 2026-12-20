@@ -1,5 +1,6 @@
 """CLI smoke tests with in-memory serial ports, never the host's port inventory."""
 from contextlib import nullcontext, redirect_stdout, redirect_stderr
+from dataclasses import replace
 import io
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import can_load as L
 import hwlib as H
 import run as R
 import station as S
@@ -24,7 +26,7 @@ class StationTests(unittest.TestCase):
         self.tmp = Path(self.enter(tempfile.TemporaryDirectory()))
         self.enter(patch.object(S, "HERE", self.tmp))
         clock = Clock()
-        for module in (R, H):
+        for module in (R, H, L):
             self.enter(patch.object(module, "time", clock))
         self.a, self.b = Board(0), Board(1)
         self.a.other, self.b.other = self.b, self.a
@@ -85,6 +87,40 @@ class StationTests(unittest.TestCase):
         self.assertFalse(self.a.applies or self.b.applies)
         self.assertEqual(self.b.commands[-1], 4)
         self.assertEqual(self.report()["records"][-1]["status"], "FAIL")
+
+    def test_can_load_checks_both_unchanged_boards(self):
+        for board in (self.a, self.b):
+            board.preset(can=500000)
+        self.assertEqual(S.main(["can-load", *self.ids, "--seconds", "1"]), 0)
+        self.assertFalse(self.a.applies or self.b.applies)
+        records = self.report()["records"]
+        snapshots = [r for r in records if r["name"] == "结束快照"]
+        self.assertEqual([r["mac"] for r in snapshots], list(MAC))
+        for r in snapshots:
+            self.assertFalse(r["possibly_written"] or r["config_diff"])
+            self.assertEqual((r["temp_c"], r["peak_c"]), (42.1, 51.7))
+            self.assertFalse(r["flags"]["temp_alarm"])
+        self.assertEqual((records[-1]["name"], records[-1]["status"]), ("can-load", "PASS"))
+
+    def test_can_load_external_change_fails_without_overwriting(self):
+        for board in (self.a, self.b):
+            board.preset(can=500000)
+        can = self.a.can
+
+        def external_edit(frame):
+            if frame.seq == 1:
+                self.a.cfg = replace(self.a.cfg, led=33)
+            can(frame)
+
+        with patch.object(self.a, "can", side_effect=external_edit):
+            self.assertEqual(S.main(["can-load", *self.ids, "--seconds", "1"]), 1)
+        self.assertFalse(self.a.applies or self.b.applies)
+        self.assertEqual(self.a.cfg.led, 33)
+        records = self.report()["records"]
+        snapshots = [r for r in records if r["name"] == "结束快照"]
+        self.assertEqual([r["config_diff"] for r in snapshots], [{"led": [20, 33]}, {}])
+        self.assertIn("保留外部配置", records[-1]["error"])
+        self.assertEqual(records[-1]["status"], "FAIL")
 
     def test_reject_bad_arguments_without_ports(self):
         for args in (["can", *self.ids, "--seconds", "10"],

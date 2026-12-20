@@ -113,3 +113,7 @@ npm run test:firmware
 重新生成固件和桌面端发布文件后，在根目录执行 `./bundle.ps1`。脚本会核对校验清单，打包固件、轻量版 Windows 程序、快速开始和验证记录，再逐项检查压缩包中的发布文件。带 WebView2 固定运行时的便携 ZIP 由桌面端 `package-webview.ps1` 单独生成；离线安装包可按桌面端打包说明另行生成。建议使用 PowerShell 7。
 
 后续修改请遵循[项目协作约定](AGENTS.md)，同步更新 Markdown 和验证记录。
+
+### 发布前复核
+
+使用 PowerShell 7 运行 `./device/tests/bundle_test.ps1`，可在独立临时目录验证打包拒绝旧版本、错误芯片及错误项目。实际发布前重新运行 `./device/package.ps1` 和 `./desktop/src-tauri/build.ps1`，再运行 `./bundle.ps1`。工程版本、固件镜像及文档必须对应，固件与桌面各有独立版本号。若要换机离线运行，请选用带 WebView2 的便携 ZIP 或离线安装版。见[四阶段验证记录](验证记录.md)。

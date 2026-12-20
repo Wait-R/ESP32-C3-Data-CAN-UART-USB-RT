@@ -103,7 +103,7 @@ def run_stream_load(rig, seconds, *, wireless=False):
         time.sleep(2)
     for i in ((0,) if wireless else (0, 1)):
         if not wireless:
-            rig.apply(i, replace(rig.current[i], mode=5, packet=0,
+            rig.apply(i, replace(rig.current[i], mode=5, reliable=1, packet=0,
                                  baud=baud, bits=8, parity=0, stop=1))
         before = _observe(rig, i, wireless)
         _transfer(rig.ports[i], seconds, rate, rig.log, "AB"[i])
@@ -118,4 +118,4 @@ def run_stream_load(rig, seconds, *, wireless=False):
             if changed["drops"] or changed["errors"] or changed["disconnects"]:
                 raise RuntimeError(f"{side} 持续回环出现丢弃、接口错误或断线")
         rig.log.pass_("M03 无线持续回环" if wireless else "M05 本机持续回环",
-                      side="AB"[i], baud=baud, target_Bps=rate)
+                      side="AB"[i], baud=baud, reliable=rig.current[i].reliable, target_Bps=rate)
