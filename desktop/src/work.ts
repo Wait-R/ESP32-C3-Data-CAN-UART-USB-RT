@@ -93,7 +93,7 @@ function make(s:Session) {
     s, capture:markRaw(new Capture()), updated:0, tick:0, jobs:shallowReactive(new Map<string,Job>()),
     canCapture:markRaw(new Capture()), passiveDecoder:markRaw(new Decoder()),
     passiveCan:!s.sim && usb?.vid===0x303a && usb.pid===0x1001,
-    draft:null as {local:Config;peer:Config;peerMac?:string;base:Config;peerBase:Config;conflicts:string[]}|null,
+    draft:null as {identity:string;stale:boolean;local:Config;peer:Config;peerMac?:string;base:Config;peerBase:Config;conflicts:string[]}|null,
     last: {rx:s.rx,tx:s.tx,at:performance.now()}, rx:[0], tx:[0], samples:markRaw(new Samples()),
     parser:{type:'Uint16',little:true,offset:0,stride:2} as Parser, parsing:false,
     txHex:false, message:'', suffix:'', method:0, period:1000, commands:[''], rxHex:false,

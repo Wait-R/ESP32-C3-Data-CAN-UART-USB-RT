@@ -3,6 +3,7 @@ import argparse
 from pathlib import Path
 import struct
 import subprocess
+from threading import Timer
 
 import hwlib as H
 from run import check
@@ -47,15 +48,33 @@ def exercise(executable):
     command(H.TYPE_CAN_FRAME, H.CanFrame(0x123).encode_body())
     command(H.TYPE_CAN_STATS)
 
-    requests = "".join(f"{side}{H.encode_frame(op, i, body).hex()}\n"
-                       for i, (op, body, side) in enumerate(script, 1))
     tickets = list(range(101, 117))
-    requests += "A" + b"".join(H.encode_frame(H.TYPE_CAN_STATS, t) for t in tickets).hex() + "\n"
-    result = subprocess.run([str(executable.resolve()), "--pipe"], text=True, input=requests,
-                            capture_output=True, timeout=20, check=True)
-    replies = result.stdout.splitlines()
-    check(len(replies) == len(script) + 1, "模拟应答数量异常")
-    batch = replies.pop()
+    replies, target = [], None
+    with subprocess.Popen([str(executable.resolve()), "--pipe"], text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        watchdog = Timer(30, proc.kill)
+        watchdog.start()
+        try:
+            def exchange(request):
+                proc.stdin.write(request + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                check(line, "模拟器意外退出或超时")
+                return line.rstrip("\r\n")
+
+            for i, (op, body, side) in enumerate(script, 1):
+                request = H.encode_frame(op, i, H.management_body(op, body, target))
+                line = exchange(side + request.hex())
+                replies.append(line)
+                if op == H.CMD_READ:
+                    target = H.read_target(H.decode_frame(bytes.fromhex(line.split(" ")[0])).body[1:])
+            batch = exchange("A" + b"".join(H.encode_frame(H.TYPE_CAN_STATS, t) for t in tickets).hex())
+            proc.stdin.close()
+            check(proc.wait() == 0, "模拟器退出异常")
+        finally:
+            watchdog.cancel()
+            if proc.poll() is None:
+                proc.kill()
     config = H.C3Config()
     outcomes = []
     for seq, ((op, body, _), line) in enumerate(zip(script, replies), 1):
@@ -77,7 +96,7 @@ def exercise(executable):
         data = reply.body[1:]
         if op == H.CMD_READ:
             snaps = H.parse_snapshots(data)
-            check(all(s.fw_version >= (2, 1, 0) for s in snaps), "需要重新编译 2.1 模拟固件")
+            check(all(s.fw_version >= (2, 2, 0) for s in snaps), "需要重新编译 2.2 模拟固件")
             if config.mode == 6:
                 check(not snaps.remote and snaps.local.cfg == config and snaps.local.config_via_usb
                       and snaps.local.radio_on is False, "M06 本机 USB 及射频状态不符")

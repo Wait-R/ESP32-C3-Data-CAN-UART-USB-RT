@@ -16,7 +16,8 @@ function node(label: string, usbEnd: boolean) {
     alarm: false,
     password: false,
     uptime: 0,
-    fw: '2.1.0',
+    fw: '2.2.0',
+    binding: 1,
     rx: 0,
     tx: 0,
     drops: 0,
@@ -100,10 +101,12 @@ export function simulate(s: Session, k: number, b: Uint8Array, password?: string
       record('配置已更改')
       break
     case op.pair:
+      for (const d of pair) d.status.binding = (d.status.binding + 1) & 65535
       paired = true
       record('配对成功')
       break
     case op.unpair:
+      for (const d of pair) d.status.binding = (d.status.binding + 1) & 65535
       paired = false
       record('解除绑定')
       break

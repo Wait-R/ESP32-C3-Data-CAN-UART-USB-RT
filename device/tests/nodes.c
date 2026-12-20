@@ -266,11 +266,29 @@ static void run(unsigned ms)
 static const uint8_t key[] = {0x1b, 0xf2, 0x65, 0x96, 0xe7, 0x04, 0x21, 0x3a,
                               0xb8, 0x09, 0x17, 0xc5, 0x30, 0xdf, 0x77, 0x94};
 static uint8_t host[1042];
+static unsigned management_frame(uint8_t *out, unsigned k, unsigned id, const void *data, unsigned n)
+{
+    if (k == ENTER)
+        return frame(out, k, id, data, n);
+    uint8_t body[16 + 8 + 2 * CFG];
+    memcpy(body, key, 16);
+    unsigned off = 16;
+    if ((k == APPLY && n == CFG * 2) || k == START ||
+        (k == HISTORY && n == 6 && ((const uint8_t *)data)[0] == 1)) {
+        wr16(body + 16, g.binding);
+        memcpy(body + 18, g.nv.peer, 6);
+        off += 8;
+    }
+    assert(off + n <= sizeof body);
+    if (n)
+        memcpy(body + off, data, n);
+    return frame(out, k, id, body, off + n);
+}
 static void cmd(unsigned op, const void *data, unsigned n, unsigned code)
 {
     pick(0);
     A.n = 0;
-    unsigned len = frame(host, op, 35, data, n);
+    unsigned len = management_frame(host, op, 35, data, n);
     for (unsigned i = 0; i < len; i++)
         c3_input(C3_USB, host + i, 1, now);
     run(160);
@@ -895,6 +913,49 @@ static void usb_pairing(void)
     leave();
     puts("PASS passive pairing status, repeated short presses preserve the active handshake");
 }
+static void management_guard(void)
+{
+    fresh_pair();
+    assert(pair_start());
+    run(3800);
+    check_binding();
+    enter();
+    cmd(READ, NULL, 0, 0);
+    assert(A.n == 19 + 2 * SNAP && rd16(A.data + 15 + 38) == g.binding);
+    uint8_t config[2 * CFG];
+    memcpy(config, A.data + 15, CFG);
+    memcpy(config + CFG, A.data + 15 + SNAP, CFG);
+    config[34] = config[CFG + 34] = 77;
+    c3_key(false, 100, now);
+    assert(!g.pair.seeking);
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned op = i == 0 ? APPLY : i == 1 ? HISTORY : START;
+        uint8_t req[6] = {1, HIST_LIFE};
+        unsigned len = management_frame(host, op, 77, i ? req : config,
+                                        i == 0 ? sizeof config : i == 1 ? 6 : 1);
+        for (unsigned pos = 30; pos <= 32; pos += 2) {
+            host[pos] ^= 1; // stale generation, then stale MAC, with a valid CRC
+            wr32(host + len - 4, checksum(host + 8, len - 12));
+            A.n = 0;
+            c3_input(C3_USB, host, len, now);
+            run(100);
+            assert(!g.req_n && !g.test.kind && A.n == 19 && A.data[14] == 10);
+            assert(cfg_now.led != 77 && B.node.nv.cfg.led != 77);
+            host[pos] ^= 1;
+        }
+    }
+    leave();
+    unsigned len = management_frame(host, READ, 99, NULL, 0);
+    c3_input(C3_UART, host, len, now);
+    run(500);
+    assert(!B.n && !g.host);
+    host[14] ^= 1;
+    wr32(host + len - 4, checksum(host + 8, len - 12));
+    c3_input(C3_UART, host, len, now);
+    run(500);
+    assert(B.n == len && !memcmp(B.data, host, len));
+    puts("PASS management marker after exit, transparent lookalike, stale MAC and generation rejected");
+}
 static void staggered_pairing(void)
 {
     for (unsigned first = 0; first < 2; first++) {
@@ -1016,6 +1077,14 @@ static int pipe_session(void)
     join();
     char line[4100];
     while (fgets(line, sizeof line, stdin)) {
+        if (line[0] == 'X') {
+            boot(1);
+            run(3000);
+            A.n = B.n = 0;
+            puts(" ");
+            fflush(stdout);
+            continue;
+        }
         unsigned side = line[0] == 'B';
         unsigned len = 0, byte = 0;
         for (const char *p = line + 1; len < sizeof host && sscanf(p, "%2x", &byte) == 1; p += 2)
@@ -1243,6 +1312,7 @@ int main(int argc, char **argv)
     usb_pairing();
     staggered_pairing();
     standalone();
+    management_guard();
     thermal_reboot();
     thermal_storage();
     choices();

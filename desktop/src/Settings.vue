@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
 import { Save, Upload, Download, RefreshCw, Radio, Cpu, KeyRound, Lightbulb, RadioTower, ArrowLeftRight } from 'lucide-vue-next'
-import { apply, query, pair, unpair, setPassword, reset, ledTest, defaultConfig, type Config } from './engine'
+import { apply, bindingKey, query, pair, unpair, setPassword, reset, ledTest, defaultConfig, type Config } from './engine'
 import {pack, unpack} from './engine/codec'
 import { radios, canRates, modes, pad, save, run, pickFile, type Workspace } from './work'
 import SerialFields from './SerialFields.vue'
 const p=defineProps<{w:Workspace}>()
 const s=p.w.s
-if(!p.w.draft)p.w.draft={local:{...s.config!},peer:{...s.peer||defaultConfig()},peerMac:s.remote?.mac,
+if(!p.w.draft)p.w.draft={identity:bindingKey(s),stale:false,local:{...s.config!},peer:{...s.peer||defaultConfig()},peerMac:s.remote?.mac,
   base:{...s.config!},peerBase:{...s.peer||defaultConfig()},conflicts:[]}
 const draft=p.w.draft
 const {local,peer}=draft
@@ -34,6 +34,16 @@ function merge(side:string,form:Config,base:Config,device:Config){
 }
 function syncDraft(){
   if(!s.config)return
+  if(draft.identity!==bindingKey(s)){
+    draft.stale=true
+    draft.identity=bindingKey(s)
+    Object.assign(local,s.config)
+    Object.assign(draft.base,s.config)
+    Object.assign(peer,s.peer||defaultConfig())
+    Object.assign(draft.peerBase,peer)
+    draft.peerMac=s.remote?.mac
+    arm.value=''
+  }
   const conflicts=merge('本端',local,draft.base,s.config)
   if(s.peer && s.remote?.mac){
     if(draft.peerMac!==s.remote.mac){
@@ -45,7 +55,7 @@ function syncDraft(){
   }
   draft.conflicts=conflicts
 }
-watch([()=>s.config,()=>s.peer,()=>s.remote?.mac,remote],syncDraft,{immediate:true})
+watch([()=>bindingKey(s),()=>s.config,()=>s.peer,()=>s.remote?.mac,remote],syncDraft,{immediate:true})
 watch([local,peer],()=>{result.value=''}, {flush:'sync'})
 const bus=computed(()=>local.mode%2?'UART1':'CAN')
 const ports=computed(()=>{
@@ -90,12 +100,15 @@ async function reload(){
     await query(s)
     Object.assign(local,s.config)
     if(s.peer)Object.assign(peer,s.peer)
+    draft.identity=bindingKey(s)
+    draft.stale=false
     syncDraft()
   },'已从设备读取配置')
 }
 function submit(){
   void action(async()=>{
     syncDraft()
+    if(draft.stale)throw Error('绑定已改变，请重新读取后核对')
     if(draft.conflicts.length)throw Error('设备参数已变化，请重新读取后核对')
     const params=files()
     await apply(s,params.local,params.peer)
@@ -121,8 +134,9 @@ const confirmText=(name:string)=>arm.value===name?'再次点击确认'+name:name
       <label class="file"><Upload/>导入 JSON<input hidden type="file" accept=".json" @change="load"></label>
       <button @click="exportConfig"><Download/>导出 JSON</button>
       <div class="spacer"></div>
-      <button class="primary" :disabled="busy||draft.conflicts.length>0||s.state!=='open'" @click="submit"><Save/>{{remote?'应用并保存两端':'应用并保存本端'}}</button>
+      <button class="primary" :disabled="busy||draft.stale||draft.conflicts.length>0||s.state!=='open'" @click="submit"><Save/>{{remote?'应用并保存两端':'应用并保存本端'}}</button>
     </div>
+    <div v-if="draft.stale" role="alert" class="notice">绑定关系已改变，旧草稿已清除。请点击“重新读取”并核对两端设备。</div>
     <div v-if="draft.conflicts.length" role="alert" class="notice">设备和草稿同时修改了 {{draft.conflicts.join('、')}}。请导出草稿留存或点击“重新读取”获取设备参数，再核对后保存。</div>
     <div v-if="result" class="note success">{{result}}</div>
     <div v-if="s.requiresConfig" class="notice">请先重新读取配置，核对设备上已保存的参数。</div>

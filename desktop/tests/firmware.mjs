@@ -21,6 +21,7 @@ const fixture = await build({
     contents: `
     import {mockIPC,mockWindows} from '@tauri-apps/api/mocks'
     import {emit} from '@tauri-apps/api/event'
+    import {encode} from './src/engine/codec.ts'
     window.isTauri=true
     mockWindows('main')
     window.opens=[]
@@ -45,7 +46,26 @@ const fixture = await build({
         return
       }
       const fail=window.failTx && args.data[9]===33
+      const id=args.data[10]|(args.data[11]<<8)
+      if(kind===16 && window.staleBinding){
+        window.staleBinding=false
+        const body=Uint8Array.from(args.data.slice(14,-4))
+        body[16]^=1
+        args.data=[...encode(kind,id,body)]
+      }
       const out=await window.c3pipe(args.path,args.data,fail)
+      if(kind===2 && window.legacy){
+        window.legacy=false
+        const body=Uint8Array.from(out[0].slice(14,-4))
+        body[1+52+18]=0x21
+        out[0]=[...encode(0x82,id,body)]
+      }
+      if(kind===15 && window.radioFixture)
+        out[0]=[...encode(0x8f,id,Uint8Array.of(0,2,3,9,3,0,1,119,0))]
+      if(kind===16 && window.halfReply){
+        window.halfReply=false
+        out[args.path==='COM41'?0:1].length=args.path==='COM41'?14:29
+      }
       if(window.loseReply===kind){window.loseReply=undefined;return}
       if(window.hideResult && args.data[9]===33)return
       if(kind===4 && window.onLeave){
@@ -97,6 +117,26 @@ try {
   const inject = (path,data) => page.evaluate(([p,bytes]) => window.injectRx(p,bytes),[path,data])
   const passive = page.getByLabel('被动接收 C3Link CAN 报文')
   const rows = page.locator('.console tr.rx')
+  // The port list is read-only from the script's perspective. Enumerate new
+  // hardware through the same IPC channel that production uses.
+  const button=name=>page.getByRole('button',{name,exact:true}).first()
+  await button('打开 COM41').waitFor()
+  await page.evaluate(()=>{
+    localStorage.setItem('c3.port','COM9')
+    localStorage.setItem('c3.serial.COM9',JSON.stringify({baud:57600,bits:7,parity:'even',stop:2}))
+  })
+  await page.reload()
+  await button('打开 COM41').waitFor()
+  await page.evaluate(()=>window.ports.push({path:'COM9'}))
+  await button('刷新').click()
+  await button('打开 COM9').waitFor()
+  await button('主机串口参数 57600 · 7E2').waitFor()
+  await page.locator('main article .port').filter({hasText:'SIM-A'}).click()
+  await page.evaluate(()=>{window.ports.length=2})
+  await button('刷新').click()
+  await button('打开 SIM-A').waitFor()
+  assert.deepEqual(await page.evaluate(()=>window.C3.devices()),[])
+  console.log('PASS late enumeration, recent serial settings and explicit selection')
   await call('connect', a, a)
   await inject(a, wire.slice(0,13))
   await inject(a, wire.slice(13))
@@ -114,6 +154,11 @@ try {
   await assert.rejects(call('sendCan', a, frame), /已配置/)
   assert.equal(await page.evaluate(() => window.writes), 0)
   console.log('PASS native USB fragmented passive CAN, raw RX counted once, no probe or TX')
+  await page.evaluate(()=>{window.legacy=true})
+  await assert.rejects(call('enter',a),/2\.2\.0/)
+  assert.equal((await call('state',a)).requiresConfig,true)
+  assert.deepEqual(await page.evaluate(()=>window.kinds),[1,2])
+  console.log('PASS older READ version refuses further configuration and polls')
   const initial = await call('enter', a)
   const modern=hasRadioStatus(initial.status.fw)
   if(process.env.C3_EXPECT_FW)assert.equal(initial.status.fw,process.env.C3_EXPECT_FW)
@@ -129,6 +174,15 @@ try {
   assert.equal(initial.status.viaUSB, true)
   assert.equal(initial.peer.baud, 115200)
   assert.equal(initial.remote.mac, initial.status.peer)
+  await call('route',a,'home')
+  await page.evaluate(()=>{window.radioFixture=true})
+  await call('query',a)
+  for (const text of ['预设 远距离','实际 均衡','已回退均衡','无线重试中','有线故障','变更待确认','保留记录，等待对端补确认','两端路径不匹配，请核对模式和 USB 方向'])
+    await page.getByText(text,{exact:true}).first().waitFor()
+  await page.evaluate(()=>{window.radioFixture=false})
+  await call('query',a)
+  await call('route',a,'can')
+  console.log('PASS live dashboard radio fault, fallback and retained decisions from IPC')
   const history = hasHistory(initial.status.fw)
   if (history) {
     const local = await call('history',a,4)
@@ -145,6 +199,15 @@ try {
       assert.ok(page.rows.length<=8)
     }
     console.log('PASS local and remote history pages read through the C pair')
+    await page.evaluate(()=>{window.staleBinding=true})
+    await assert.rejects(call('history',a,4,1),/绑定设备已改变/)
+    assert.equal((await call('state',a)).requiresConfig,true)
+    await call('enter',a)
+    await page.evaluate(()=>{window.halfReply=true})
+    await assert.rejects(call('history',a,4),/超时/)
+    assert.ok((await call('state',a)).requiresConfig)
+    await call('enter',a)
+    console.log('PASS stale wire binding rejected and truncated reply isolated from re-entry')
   } else {
     await assert.rejects(call('history',a,4),/固件/)
     assert.ok(!await page.evaluate(()=>window.kinds.includes(16)))
@@ -212,6 +275,11 @@ try {
   if (history) {
     assert.equal((await call('history',b,4,1)).mac,initial.status.mac)
     console.log('PASS fragmented 7-bit remote lifetime snapshot')
+    await page.evaluate(()=>{window.halfReply=true})
+    await assert.rejects(call('history',b,4),/超时/)
+    assert.ok((await call('state',b)).requiresConfig)
+    await call('enter',b)
+    console.log('PASS truncated UART7 header and odd nibble do not poison the next session')
   }
   const raw7=[0x49,0x57,0,0x40,0x50,0x7f]
   await page.evaluate(data=>{window.onLeave=data},raw7)
@@ -271,6 +339,47 @@ try {
   await assert.rejects(call('sendCan',a,frame),/重新确认/)
   assert.equal(await page.evaluate(()=>window.writes),revoked)
   console.log('PASS M04 to M03 from B revokes stale CAN writes and stats on A')
+  await call('enter',a)
+  await call('exit',a)
+  await page.evaluate(()=>{
+    const C=window.C3, path='COM41'
+    C.cmd('state',[],path).config.mode=6
+    C.cmd('peer',[],path).mac='invalid'
+    C.cmd('status',[],path).radio.saved='invalid'
+    const off=C.on((s,dir,bytes)=>{ if(s.path===path){ s.config.mode=6; bytes.fill(99) }})
+    window.off=off
+  })
+  await call('send',a,[1,2,3])
+  await page.evaluate(()=>window.off())
+  assert.equal((await call('state',a)).config.mode,3)
+  assert.equal((await call('peer',a)).mac,initial.remote.mac)
+  assert.notEqual((await call('status',a)).radio.saved,'invalid')
+  assert.deepEqual((await call('log',b)).at(-1).bytes,[1,2,3])
+  await assert.rejects(call('sendCan',a,frame),/已配置/)
+  console.log('PASS script drafts, nested fields and traffic callbacks cannot alter the confirmed route')
+  await page.evaluate(()=>{window.loseReply=1})
+  const waiting=assert.rejects(call('enter',a),/超时/)
+  await page.waitForFunction(()=>window.C3.cmd('state',[],'COM42').pausedBy==='COM41')
+  assert.equal((await call('state',a)).requiresConfig,true)
+  await assert.rejects(call('send',b,[9]),/暂停/)
+  await waiting
+  const frozen=await page.evaluate(()=>window.writes)
+  for(const path of [a,b])await assert.rejects(call('send',path,[4,5,6]),/重新确认/)
+  assert.equal(await page.evaluate(()=>window.writes),frozen)
+  console.log('PASS ENTER pauses both endpoints before its reply and loses no TX to an unknown session')
+  await call('enter',a)
+  await call('exit',a)
+  await call('enter',b)
+  const beforeReboot=(await call('state',a)).rx
+  const writesAtReboot=await page.evaluate(()=>window.writes)
+  device.stdin.write('X\n')
+  assert.equal((await lines.next()).value,' ')
+  await page.waitForFunction(()=>window.C3.cmd('state',[],'COM42').requiresConfig,undefined,{timeout:8500})
+  await page.waitForTimeout(3400)
+  assert.equal((await call('state',a)).rx,beforeReboot)
+  assert.equal(await page.evaluate(()=>window.writes),writesAtReboot+1)
+  assert.equal(await page.evaluate(()=>window.kinds.at(-1)),2)
+  console.log('PASS UART adapter survives reboot, protected poll emits no UART traffic and stops on loss')
   await call('enter',a)
   await page.evaluate(()=>{window.loseReply=4})
   await assert.rejects(call('exit',a),/超时/)

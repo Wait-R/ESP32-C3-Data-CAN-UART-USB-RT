@@ -89,7 +89,7 @@ static void participant_cmd(unsigned op, const void *data, unsigned n)
 {
     pick(1);
     B.n = 0;
-    unsigned len = frame(host, op, 37, data, n);
+    unsigned len = management_frame(host, op, 37, data, n);
     c3_input(C3_USB, host, len, now);
     run(160);
     assert(B.n >= 19 && B.data[9] == (op | 128) && !B.data[14]);
@@ -113,7 +113,7 @@ static void delay_change(bool encryption, bool accepted)
         c[CFG + 35] = 78;
         c[CFG + 37] = 76;
         A.n = 0;
-        unsigned n = frame(host, APPLY, 37, c, sizeof c);
+        unsigned n = management_frame(host, APPLY, 37, c, sizeof c);
         c3_input(C3_USB, host, n, now);
         run(1100);
         assert(A.n == 19 && A.data[14] == 4);
@@ -355,7 +355,7 @@ static void encryption_tests(void)
         if (i == 0) {
             blackhole = RESPONSE;
             A.n = 0;
-            unsigned len = frame(host, APPLY, 37, c, sizeof c);
+            unsigned len = management_frame(host, APPLY, 37, c, sizeof c);
             c3_input(C3_USB, host, len, now);
             run(1100);
             assert(A.n == 19 && A.data[14] == 4);

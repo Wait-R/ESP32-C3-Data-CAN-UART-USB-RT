@@ -72,7 +72,7 @@ class StationTests(unittest.TestCase):
             self.assertEqual(S.main(["check"]), 0)
         self.connect.assert_called_once_with(list(MAC))
         for board in (self.a, self.b):
-            self.assertEqual(board.commands, [1, 2, 15, 4])
+            self.assertEqual(board.commands, [1, 2, 15, 16, 16, 16, 16, 4])
         report = self.report()
         self.assertEqual(report["summary"]["FAIL"], 0)
         self.assertEqual(report["records"][-1]["name"], "check")
@@ -88,19 +88,19 @@ class StationTests(unittest.TestCase):
         self.assertEqual(self.b.commands[-1], 4)
         self.assertEqual(self.report()["records"][-1]["status"], "FAIL")
 
-    def test_mixed_preflight_history_and_64_bit_lifetime(self):
-        self.b.firmware = (0x21, 0)
+    def test_dual_preflight_history_and_64_bit_lifetime(self):
+        self.b.firmware = (0x22, 0)
         self.assertEqual(S.main(["check", *self.ids]), 0)
-        self.assertEqual(self.a.commands, [1, 2, 15, 4])
+        self.assertEqual(self.a.commands, [1, 2, 15, 16, 16, 16, 16, 4])
         self.assertEqual(self.b.commands, [1, 2, 15, 16, 16, 16, 16, 4])
         rows = [r for r in self.report()["records"] if r["name"] == "历史诊断"]
-        self.assertEqual(len(rows), 1)
-        r = rows[0]
+        self.assertEqual(len(rows), 2)
+        r = rows[1]
         self.assertEqual((r["side"], r["boot_count"], r["lifetime_s"], r["lost_records"]),
                          ("B", 11, (1 << 33) + 1, 3))
 
     def test_history_failure_stops_preflight_and_leaves_config(self):
-        self.a.firmware = (0x21, 0)
+        self.a.firmware = (0x22, 0)
         for flags in (0, 3):
             self.a.history_flags = flags
             self.a.commands.clear()
@@ -183,17 +183,17 @@ class StationTests(unittest.TestCase):
         for board in (self.a, self.b):
             self.assertEqual(board.active, board.initial)
 
-    def test_205_does_not_send_command_15_or_batch(self):
+    def test_205_stops_before_command_15_or_batch(self):
         snapshot = Board.snapshot
 
         def older(board):
             b = bytearray(snapshot(board))
-            b[71] = 5
+            b[70:72] = bytes((0x20, 5))
             return bytes(b)
 
         with patch.object(Board, "snapshot", older):
-            self.assertEqual(S.main(["can", *self.ids]), 0)
-        self.assertEqual(self.report()["summary"]["SKIP"], 1)
+            self.assertEqual(S.main(["can", *self.ids]), 1)
+        self.assertFalse(self.a.applies or self.b.applies)
         self.assertNotIn(15, self.a.commands + self.b.commands)
 
     def test_radio_load_rejects_unbound_board_before_write(self):

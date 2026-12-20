@@ -311,11 +311,11 @@ static void raw(unsigned port, const uint8_t *b, unsigned n)
  * 还原为一个字节，解码结果不得超过 128 字节临时缓冲；其他端口按原样
  * 解释。随后按 9 字节固定头逐字节匹配前缀，不足时返回等待后续字节。
  *
- * 非本端管理会话、且端口未做协议封装时，仅允许类型为 ENTER；读取到长度
- * 后拒绝超过 1024 字节、七位模式超过 110 字节负载、以及 ENTER 负载不在
+ * 非本端管理会话、且端口未做协议封装时，只保留完整识别码的管理帧；读取到长度
+ * 后拒绝超过 1024 字节、七位模式超过 142 字节负载、以及 ENTER 负载不在
  * 16～48 字节的帧。完整帧还需校验 CRC。通过后消费该帧并保留尾部数据。端口启用协议
  * 封装且类型为业务块时直接送到 ingest()（BYTES 或 CAN_FRAME，长度不超过 PAYLOAD）；
- * 其他情况仅在本主机配置会话中或类型为 ENTER 时交给 command()。
+ * 未进入管理时吞掉迟到的有效管理帧，避免其成为透明业务。
  *
  * 任一条件失败都只把第一个物理字节按透明数据输出并移除，再重新检查剩余
  * 字节，使候选头与后续字节重叠时不会漏掉真正的帧起始。
@@ -324,7 +324,7 @@ static void parse(unsigned port, Parser *p)
 {
     bool low = seven(port);
     unsigned factor = low ? 2 : 1;
-    uint8_t tmp[128];
+    uint8_t tmp[160];
     while (p->n) {
         const uint8_t *b = p->data;
         unsigned n = p->n / factor;
@@ -339,7 +339,8 @@ static void parse(unsigned port, Parser *p)
             goto miss;
         if (n < 10)
             return;
-        if (!g.host && !framed(port) && b[9] != ENTER)
+        bool management = b[9] >= ENTER && b[9] <= HISTORY;
+        if (!g.host && !framed(port) && !management)
             goto miss;
         if (n < 14)
             return;
@@ -350,13 +351,14 @@ static void parse(unsigned port, Parser *p)
             c3_fault(0, 1, g.now);
             goto miss;
         }
-        // A data port accepts only ENTER or its active USB business protocol.
-        if (framed(port) && !g.host && b[9] != ENTER &&
+        // A stale management request must never be treated as a USB business frame.
+        if (framed(port) && !g.host && !management &&
             (can_mode() ? (b[9] != CAN_FRAME && b[9] != CAN_STATS) : (b[9] != BYTES || len > PAYLOAD))) {
             c3_fault(0, 1, g.now);
             goto miss;
         }
-        if (len > 1024 || (low && len + 18 > sizeof tmp) || (b[9] == ENTER && (len < 16 || len > 48)))
+        if (len > 1024 || (low && len + 18 > sizeof tmp) ||
+            (management && (len < 16 || len > (b[9] == ENTER ? 48 : 128))))
             goto miss;
         if (n < len + 18)
             return;
@@ -371,15 +373,17 @@ static void parse(unsigned port, Parser *p)
         uint8_t k = b[9];
         // Transparent traffic is reserved only by the full gate. A matching gate
         // with an incorrect password is still a private management request.
-        if (k == ENTER && !g.host && !framed(port) && !enter_gate_matches(b + 14, len))
+        if (management && !enter_gate_matches(b + 14, 16))
             goto miss;
         unsigned consumed = (len + 18) * factor;
         if (port == C3_USB && can_mode() && (k == CAN_FRAME || k == CAN_STATS))
             can_usb(k, rd16(b + 10), b + 14, len);
         else if ((k == BYTES || k == CAN_FRAME) && framed(port) && len <= PAYLOAD)
             ingest(port, k, b + 14, len);
-        else if (k == ENTER || g.host)
+        else if (k == ENTER)
             command(port, k, rd16(b + 10), b + 14, len);
+        else if (management)
+            guarded_command(port, k, rd16(b + 10), b + 14, len);
         // A management command may already have purged the parser.
         if (p->n <= consumed) {
             p->n = 0;

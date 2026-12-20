@@ -72,11 +72,11 @@ static bool decode(C3Config *c, const uint8_t *p)
 /**
  * @brief 生成 140 字节状态快照。
  *
- * 前 52 字节为当前配置的线格式（保留字节填 0）；随后 88 字节为状态：
+ * 前 52 字节为当前配置的线格式（偏移 38 存本机绑定代次）；随后 88 字节为状态：
  * 本端 MAC(6)、绑定对端 MAC(6，未绑定为 0)、标志字节（bit0=链路已连接且
  * 同步，bit1=正在发现或握手，bit2=告警或 NTC 故障，bit3=过温，bit4=已设
  * 口令，bit5=当前配置主机端口为 USB）、RSSI（int8）、当前温度（小端 int16）、
- * 最高温度（小端 int16）、固件版本 0x21 与修订号、开机秒数、rx/tx 字节数、
+ * 最高温度（小端 int16）、固件版本 0x22 与修订号、开机秒数、rx/tx 字节数、
  * drops/retries/errors/disconnects 统计，最后是 40 字节事件历史。
  */
 static void snapshot(uint8_t *p)
@@ -98,6 +98,7 @@ static void snapshot(uint8_t *p)
     p[35] = c->warn;
     p[36] = c->protect;
     p[37] = c->resume;
+    wr16(p + 38, g.binding);
     wr32(p + 40, c->baud);
     wr32(p + 44, c->can);
     wr32(p + 48, c->resistor);
@@ -113,7 +114,7 @@ static void snapshot(uint8_t *p)
     p[13] = g.rssi;
     wr16(p + 14, g.temp);
     wr16(p + 16, g.stats.peak);
-    p[18] = 0x21;
+    p[18] = 0x22;
     p[19] = 0;
     wr32(p + 20, g.history.seconds + age(g.history.second_at) / 1000);
     wr32(p + 24, g.rx);
@@ -154,6 +155,36 @@ static void respond(unsigned port, unsigned k, unsigned id, unsigned code, const
     g.offset = 0;
     g.answer_n = size;
     g.last_cmd = g.now;
+}
+
+// Only complete, CRC-checked frames with the management marker reach here.
+// The marker reserves a namespace on the transparent line. It is not a password.
+void guarded_command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigned n)
+{
+    if (!g.host || g.port != port || g.answer_n || g.req_n || g.reboot || n < sizeof gate)
+        return;
+    data += sizeof gate;
+    n -= sizeof gate;
+    bool target = (k == APPLY && n != CFG) || k == START ||
+                  (k == HISTORY && (n > 6 || (n == 6 && data[0] == 1)));
+    if (target) {
+        unsigned expected = k == APPLY ? 2 * CFG : k == START ? 1 : 6;
+        if (n != 8 + expected || (k == HISTORY && data[8] != 1)) {
+            respond(port, k, id, 1, NULL, 0);
+            return;
+        }
+        if (rd16(data) != g.binding || memcmp(data + 2, g.nv.peer, 6)) {
+            respond(port, k, id, 10, NULL, 0);
+            return;
+        }
+        if (g.pair.seeking || g.pair.stage) {
+            respond(port, k, id, 6, NULL, 0);
+            return;
+        }
+        data += 8;
+        n -= 8;
+    }
+    command(port, k, id, data, n);
 }
 
 /**

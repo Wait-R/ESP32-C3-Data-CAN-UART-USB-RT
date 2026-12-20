@@ -313,6 +313,7 @@ typedef struct {
      */
     uint8_t answer[640], req[CFG + 5], reply[HISTORY_PAGE + 2];
     /** 应答总字节数、已写出字节数、待发应答长度、待发请求长度、请求编号。 */
+    uint16_t binding; // Local generation of the peer identified by READ.
     uint16_t answer_n, offset, reply_n, req_n, req_id;
     uint8_t answer_port; /**< 管理应答写回的有线端口。 */
     /** 远端请求最近重发时间、请求开始时间、本端 RPC 序号、对端请求编号、应答写超时起点、待答 PONG 序号。 */
@@ -431,6 +432,7 @@ void remote_req(uint32_t id, const uint8_t *data, unsigned n);
 void remote_reply(uint32_t id, const uint8_t *data, unsigned n);
 /** @brief 处理一条有线管理命令并准备应答。 */
 void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigned n);
+void guarded_command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigned n);
 bool enter_gate_matches(const uint8_t *data, unsigned n);
 /** @brief 序列化管理帧（9 字节头 + 命令/序号/长度 + 负载 + CRC）。 */
 unsigned frame(uint8_t *out, uint8_t k, uint16_t id, const uint8_t *b, unsigned n);

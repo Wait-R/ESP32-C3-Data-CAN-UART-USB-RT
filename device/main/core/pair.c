@@ -58,6 +58,7 @@ static void bind_peer(void)
     memcpy(next.lmk, g.pair.lmk, 16);
     g.pair.previous = g.nv;
     g.pair.provisional = true;
+    ++g.binding;
     g.nv = next;
     g.linked = g.link_timed_out = false;
     g.guest = false;
@@ -84,6 +85,7 @@ void disconnect_peer(void)
     memset(next.lmk, 0, 16);
     if (!change_reset() || !persist(&next))
         return;
+    ++g.binding;
     memset(&g.pair, 0, sizeof g.pair);
     g.linked = g.guest = g.remote_hot = g.link_timed_out = false;
     g.seen = 0;

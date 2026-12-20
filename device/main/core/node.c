@@ -364,6 +364,7 @@ void c3_init(const C3Hal *hal, const uint8_t mac[6], uint32_t now)
     g.h = hal;
     g.boot = g.now = g.saved = g.light_at = now;
     g.epoch = hal->random() | 1;
+    g.binding = (uint16_t)(g.epoch >> 16);
     g.rpc = hal->random();
     g.temp = INT16_MIN;
     memcpy(g.mac, mac, 6);
@@ -488,7 +489,7 @@ void c3_key(bool down, uint32_t held, uint32_t now)
         factory();
     else if (held >= 5000)
         disconnect_peer();
-    else
+    else if (!g.guest && (!g.host || !g.nv.bound))
         pair_start();
 }
 

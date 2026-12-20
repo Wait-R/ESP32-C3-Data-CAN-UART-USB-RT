@@ -32,6 +32,7 @@ export type RadioStatus = {
 export type Status = {
   mac: string
   peer: string
+  binding: number
   linked: boolean
   pairing: boolean
   temp: number | null

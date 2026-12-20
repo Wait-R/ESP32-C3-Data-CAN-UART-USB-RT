@@ -100,7 +100,7 @@ onBeforeUnmount(()=>{
     <div class="theme">
       <button v-for="t in themes" :key="t.id" :title="t.label" :aria-label="t.label" :class="{active:t.id===theme}" @click="theme=t.id"><component :is="t.icon"/></button>
     </div>
-    <small class="version">C3Link <span class="mono">v2.1.0</span></small>
+    <small class="version">C3Link <span class="mono">v2.2.0</span></small>
   </aside>
   <main>
     <header>

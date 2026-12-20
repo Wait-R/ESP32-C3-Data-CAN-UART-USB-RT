@@ -42,6 +42,27 @@ export const gate = Uint8Array.of(
   0x94,
 )
 export const utf = new TextEncoder()
+export function supportsManagement(fw: string) {
+  const match = /^2\.(\d+)\.\d+$/.exec(fw)
+  return !!match && +match[1] >= 2
+}
+
+// ENTER carries the gate and password. Subsequent management requests use
+// the same gate so a rebooted device can consume them on a transparent path.
+export function managementBody(
+  kind: number, data: Uint8Array, local: Status | null, peer: Status | null,
+) {
+  if (kind === op.enter) return data
+  if (kind < op.read || kind > op.history) throw Error('管理命令无效')
+  const addressed = (kind === op.apply && data.length === 104) ||
+    (kind === op.history && data[0] === 1) || kind === op.start
+  if (!addressed) return concat(gate, data)
+  if (!local || !peer || local.peer !== peer.mac || !/^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(peer.mac))
+    throw Error('对端身份未确认，请重新读取两端状态')
+  const identity = Uint8Array.of(local.binding, local.binding >>> 8,
+    ...peer.mac.split(':').map(x => parseInt(x, 16)))
+  return concat(gate, identity, data)
+}
 export function concat(...chunks: Uint8Array[]) {
   const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0))
   let p = 0
@@ -322,6 +343,7 @@ export function snapshot(data: Uint8Array) {
     if (a[i]) history.push('+' + u(i + 1) + ' s · ' + (historyNames[a[i]] || '其他异常'))
   const status: Status = {
     mac: mac(0),
+    binding: view(data).getUint16(38, true),
     peer: a.slice(6, 12).some(Boolean) ? mac(6) : '',
     linked: !!(f & 1),
     pairing: !!(f & 2),

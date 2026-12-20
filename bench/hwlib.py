@@ -1124,6 +1124,26 @@ class DeviceError(RuntimeError):
         super().__init__(f"命令 {command} 返回错误码 {code}")
 
 
+def management_body(op: int, body: bytes, target: bytes | None) -> bytes:
+    """2.2 所有后续管理请求带识别码。只接受最近一次 READ 确认的远端。"""
+    if not CMD_READ <= op <= CMD_HISTORY:
+        return body
+    if ((op == CMD_APPLY and len(body) == 104) or op == CMD_START or
+            (op == CMD_HISTORY and body[:1] == b"\x01")):
+        if not target or len(target) != 8:
+            raise ProtocolModeError("请先读取两端身份")
+        return GATE + target + body
+    return GATE + body
+
+
+def read_target(body: bytes) -> bytes | None:
+    if len(body) != 280:
+        return None
+    if body[58:64] != body[192:198] or body[52:58] != body[198:204]:
+        raise ProtocolModeError("两端绑定身份不一致")
+    return body[38:40] + body[192:198]
+
+
 class Port:
     """单线程同步传输。每个实例单独维护缓冲和票号。串口读取须有短超时。"""
 
@@ -1138,6 +1158,7 @@ class Port:
         self.can_in = []
         self.receipts = []
         self.stats = []
+        self.target = None
         self.replies = []
 
     def set_rx_mode(self, mode):
@@ -1224,12 +1245,17 @@ class Port:
         if self.rx_mode == "raw":
             raise ProtocolModeError("严格透传时不支持管理命令")
         seq = self._next_seq()
-        self.write(encode_frame(op, seq, body))
+        guarded = management_body(op, body, self.target)
+        if op in (CMD_ENTER, CMD_READ, CMD_LEAVE, 5, 6, 9):
+            self.target = None
+        self.write(encode_frame(op, seq, guarded))
         fr = self._wait(self.replies, seq, timeout)
         if fr.type != (op | 128) or not fr.body:
             raise ValueError(f"命令 {op} 的应答错误")
         if fr.body[0]:
             raise DeviceError(op, fr.body[0])
+        if op == CMD_READ:
+            self.target = read_target(fr.body[1:])
         return fr.body[1:]
 
     def send_can(self, frame, *, receipt, seq=None):

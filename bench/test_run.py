@@ -35,7 +35,7 @@ class Board:
     def __init__(self, i):
         self.i = i
         self.mac = MAC[i]
-        self.firmware = (0x20, 6)
+        self.firmware = (0x22, 0)
         self.history_flags = 1
         self.cfg = H.C3Config(mode=6, name="node" + str(i), can=(250000, 100000)[i])
         self.initial = self.cfg
@@ -109,6 +109,13 @@ class Board:
             return len(raw)
         f = H.decode_frame(raw)
         op = f.type
+        if 2 <= op <= 16:
+            assert f.body[:16] == H.GATE
+            body = f.body[16:]
+            if (op == 3 and len(body) != 52) or op == 11:
+                assert body[:8] == self.snapshot()[38:40] + self.other.snapshot()[52:58]
+                body = body[8:]
+            f = H.Frame(op, f.seq, body)
         self.commands.append(op)
         result = b""
         if op == 32:
@@ -196,9 +203,9 @@ class RigTests(unittest.TestCase):
         self.assertFalse(self.a.applies or self.b.applies)
         self.assert_restored()
 
-    def test_210_still_verifies_rate_and_queued_stats(self):
+    def test_220_still_verifies_rate_and_queued_stats(self):
         for board in (self.a, self.b):
-            board.firmware = (0x21, 0)
+            board.firmware = (0x22, 0)
         with patch.object(self.rig, "stats_burst", wraps=self.rig.stats_burst) as burst:
             self.rig.run("can")
             burst.assert_called_once_with()
@@ -208,7 +215,7 @@ class RigTests(unittest.TestCase):
         self.assert_restored()
 
     def test_preflight_rejects_incompatible_versions(self):
-        for fw in ((0x20, 4), (0x20, 5), (0x22, 0), (0x30, 6)):
+        for fw in ((0x20, 4), (0x20, 5), (0x21, 0), (0x23, 0), (0x30, 6)):
             self.a.firmware = fw
             with self.subTest(fw=fw), self.assertRaisesRegex(R.CheckFailed, "固件版本"):
                 self.rig.run("radio")

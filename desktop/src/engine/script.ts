@@ -3,6 +3,15 @@ import { listen } from '@tauri-apps/api/event'
 import * as hub from './index'
 import { utf } from './codec'
 
+// Browser callers share a JS realm with Vue. Return plain detached objects even
+// for nested properties and event callbacks, just like the IPC script clients.
+function copy<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(copy) as T
+  if (value && typeof value === 'object')
+    return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, copy(child)])) as T
+  return value
+}
+
 type Call = { method: string; args?: unknown[]; target?: string; id: string }
 export async function install() {
   let selected = ''
@@ -27,7 +36,7 @@ export async function install() {
     const get = () => target(path)
     const state = () => {
       const s = get()
-      return {
+      return copy({
         path: s.path,
         state: s.state,
         mode: s.mode,
@@ -41,7 +50,7 @@ export async function install() {
         requiresConfig: s.requiresConfig,
         pausedBy: s.pausedBy,
         testNeedsApply: s.testNeedsApply,
-      }
+      })
     }
     const enter = async (p = '') => {
       await hub.enter(get(), p)
@@ -50,7 +59,7 @@ export async function install() {
     const methods = {
       ping: () => ({ version: 2 }),
       methods: (): string[] => Object.keys(methods),
-      ports: () => hub.ports.value,
+      ports: () => copy(hub.ports.value),
       devices: () => hub.sessions.map((s) => s.path),
       connect: async (port: string, opts?: hub.SerialOptions) => {
         const s = await hub.open(port, opts)
@@ -71,13 +80,13 @@ export async function install() {
         await hub.query(get())
         return state()
       },
-      status: () => get().status,
+      status: () => copy(get().status),
       state,
-      peer: () => get().remote,
-      events: () => get().events,
-      warnings: () => get().status?.history,
+      peer: () => copy(get().remote),
+      events: () => copy(get().events),
+      warnings: () => copy(get().status?.history),
       history: (kind: hub.HistoryKind, target = 0, before = 0) => hub.history(get(), kind, target, before),
-      log: () => traffic.get(get()) || [],
+      log: () => copy(traffic.get(get()) || []),
       chart: () => (traffic.get(get()) || []).map((e) => [e.time, e.length, e.dir]),
       pair: () => hub.pair(get()),
       unpair: () => hub.unpair(get()),
@@ -89,7 +98,7 @@ export async function install() {
         return hub.send(get(), Uint8Array.from(data))
       },
       sendCan: (frame: hub.CanFrame) => hub.sendCan(get(), frame),
-      canStatus: () => get().can,
+      canStatus: () => copy(get().can),
       queryCan: () => hub.queryCan(get()),
       setParams: (local: Partial<hub.Config>, peer?: Partial<hub.Config>) => {
         const s = get()
@@ -113,7 +122,8 @@ export async function install() {
       ...api(),
       cmd: call,
       cmdName: call,
-      on: hub.subscribe,
+      on: (fn: Parameters<typeof hub.subscribe>[0]) =>
+        hub.subscribe((s, dir, data, frame) => fn(copy(s), dir, data.slice(), copy(frame))),
       bridgeStart: () => invoke('bridge_start'),
       bridgeStop: () => invoke('bridge_stop'),
     },

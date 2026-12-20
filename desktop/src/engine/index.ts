@@ -13,6 +13,8 @@ import {
   packCan,
   unpackCan,
   hasRadioStatus,
+  supportsManagement,
+  managementBody,
   radioStatus,
   snapshot,
   testStats,
@@ -44,6 +46,9 @@ function emit(s: Session, dir: 'rx' | 'tx', bytes: Uint8Array, frame?: CanFrame)
 function log(s: Session, text: string) {
   s.events.unshift({ time: Date.now(), text })
   if (s.events.length > 150) s.events.pop()
+}
+class DeviceRejection extends Error {
+  constructor(readonly code: number, message: string) { super(message) }
 }
 type Pending = { id: number; k: number; done: (b: Uint8Array) => void; fail: (e: Error) => void }
 class Channel {
@@ -165,9 +170,10 @@ function receive(s: Session, data: Uint8Array) {
         if (p.k === op.leave) ch.resuming = true
         p.done(b.slice(1))
         if (p.k === op.leave && !packet(s)) return 'raw'
-      } else
+      } else if (!b.length) p.fail(Error('设备应答为空'))
+      else
         p.fail(
-          Error(
+          new DeviceRejection(b[0],
             [
               '',
               '请求参数无效',
@@ -179,6 +185,7 @@ function receive(s: Session, data: Uint8Array) {
               '本端保存失败，请重新读取两端状态',
               '对端保存失败，请重新读取两端状态',
               '两端配置不匹配，请核对路径、加密和固件版本',
+              '绑定设备已改变，请重新进入配置并核对对端',
             ][b[0]] || '设备拒绝命令',
           ),
         )
@@ -217,7 +224,7 @@ async function request(
     return simulate(s, k, data, password) ?? new Uint8Array()
   }
   const id = (ch.id = (ch.id % 65535) + 1)
-  let frame = encode(k, id, data)
+  let frame = encode(k, id, managementBody(k, data, s.status, s.remote))
   if (ch.seven) frame = uart7(frame)
   let timer: ReturnType<typeof setTimeout> | undefined
   const generation = ch.generation
@@ -228,8 +235,8 @@ async function request(
           fail(
             Error(
               k === op.apply
-                ? '保存应答超时，两端结果未知，请重新读取'
-                : '设备应答超时，请检查接口和参数',
+                ? '保存应答超时，两端结果未知，请重新进入配置并核对'
+                : '设备应答超时，已停止查询。请检查接口和参数并重新进入配置',
             ),
           ),
         2600,
@@ -239,6 +246,15 @@ async function request(
     })
     if (ch.generation !== generation) throw Error('原串口会话已失效')
     return reply
+  } catch (e) {
+    // A timed out command may already have committed, or the device may have
+    // rebooted while a generic USB-UART adapter kept its COM handle open.
+    if (generation === ch.generation &&
+        (k === op.enter || !(e instanceof DeviceRejection) || e.code === 3 || e.code === 10)) {
+      invalidate(s)
+      log(s, '管理会话已失效，已停止自动查询，请重新进入配置')
+    }
+    throw e
   } finally {
     clearTimeout(timer)
     ch.pending = undefined
@@ -269,10 +285,21 @@ async function read(s: Session) {
   const generation = ch.generation
   const b = await request(s, op.read)
   if (!s.sim) {
-    if (b.length !== 140 && b.length !== 280) throw Error('状态长度异常')
+    if (b.length !== 140 && b.length !== 280) {
+      invalidate(s)
+      throw Error('状态长度异常，请重新进入配置')
+    }
     const local = snapshot(b)
     const peer = b.length >= 280 ? snapshot(b.slice(140)) : null
     pauseRelated(s, local.status, local.config, peer?.status)
+    if (!supportsManagement(local.status.fw) || (peer && !supportsManagement(peer.status.fw))) {
+      invalidate(s)
+      throw Error('管理协议不兼容，请等待 60 秒让设备退出配置，再将两端固件升级至 2.2.0 或更高的 2.x 版本')
+    }
+    if (peer && (local.status.peer !== peer.status.mac || peer.status.peer !== local.status.mac)) {
+      invalidate(s)
+      throw Error('两端绑定身份不一致，请重新确认配对')
+    }
     await readRadio(s, local.status, peer?.status || null)
     if (ch.generation !== generation) throw Error('原串口会话已失效')
     s.config = local.config
@@ -290,12 +317,16 @@ export function enter(s: Session, password = '') {
     const ch = channel(s)
     ch.decoder = new Decoder()
     ch.line = new Uart7Decoder()
-    await request(s, op.enter, concat(gate, p), password)
-    ch.can.stop(s.can)
+    // Freeze before the first byte of ENTER, including any related endpoint
+    // we already identified. Losing the reply must not re-enable TX.
     if (!s.sim) {
+      s.requiresConfig = true
       if (s.status && s.config) pauseRelated(s, s.status, s.config, s.remote)
-      clearRoute(s)
+      ch.can.stop(s.can)
     }
+    await request(s, op.enter, concat(gate, p), password)
+    if (s.sim) ch.can.stop(s.can)
+    else clearRoute(s)
     s.mode = 'config'
     log(s, '进入配置，业务暂停')
     await read(s)
@@ -354,15 +385,20 @@ export function leave(s: Session) {
     }
   })
 }
+export function bindingKey(s: Session) {
+  return s.status ? [s.status.mac, s.status.peer, s.status.binding].join('/') : ''
+}
+
 export function apply(s: Session, local: Config, peer?: Config) {
   // Capture the input versions before waiting behind polls or another writer.
   // A regular poll can replace the objects without changing the settings.
-  const revision = () => JSON.stringify([s.status?.mac, s.config, peer && s.remote?.mac, peer && s.peer])
+  const revision = () => JSON.stringify([bindingKey(s), s.config, peer && s.remote?.mac, peer && s.peer])
   const base = revision()
   return channel(s).serial(async () => {
     if (s.state !== 'open' || s.mode !== 'config') throw Error('请先进入配置模式')
     if (s.requiresConfig || !s.config || (peer && !s.peer) || revision() !== base)
       throw Error('设备配置已更改或尚未确认，请重新读取后再保存')
+    if (peer && (s.status?.pairing || s.remote?.pairing)) throw Error('正在配对，请等待配对结束后重新读取')
     if (
       peer &&
       ((local.mode !== peer.mode && Math.min(local.mode, peer.mode) <= 4) ||
@@ -427,7 +463,10 @@ async function testRead(s: Session) {
   }
 }
 export function startTest(s: Session, kind: Test['kind']) {
+  const identity = bindingKey(s)
   return channel(s).serial(async () => {
+    if (identity !== bindingKey(s) || s.status?.pairing || s.remote?.pairing)
+      throw Error('请重新读取两端绑定信息')
     if (s.testNeedsApply) throw Error('请先退出配置使参数生效，待两端恢复后重新进入测速')
     if (s.requiresConfig || s.status?.radio?.pending || s.remote?.radio?.pending)
       throw Error('配置变更待确认，请重新读取两端状态')
@@ -461,10 +500,11 @@ export function history(s: Session, kind: HistoryKind, target = 0, before = 0) {
   const data = historyRequest(kind, target, before)
   const device = () => (target ? s.remote : s.status)?.mac
   const mac = device()
+  const identity = bindingKey(s)
   return channel(s).serial(async () => {
     const reason = historyBlock(s, target)
     if (reason) throw Error(reason)
-    if (!mac || mac !== device()) throw Error('历史记录来源已变化，请重新读取')
+    if (!mac || mac !== device() || identity !== bindingKey(s)) throw Error('历史记录来源已变化，请重新读取')
     const reply = await request(s, op.history, data)
     return { target, mac, ...decodeHistory(reply, kind, before) }
   })
@@ -549,6 +589,8 @@ function invalidate(s: Session) {
   ch.can.stop(s.can)
   ch.resuming = false
   ch.confirmed = 0
+  ch.decoder.reset()
+  ch.line = new Uart7Decoder()
   s.requiresConfig ||= !!s.status || s.mode !== 'data' || ch.pending?.k === op.enter
   s.config = s.peer = null
   s.status = s.remote = null

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { Database, Download, RefreshCw } from 'lucide-vue-next'
-import { history, type Session } from './engine'
+import { bindingKey, history, type Session } from './engine'
 import { historyBlock, type HistoryKind, type HistoryRow, type HistoryEvent, type Trend } from './engine/history'
 import { duration, pad, run, save, stamp } from './work'
 import HistoryChart from './HistoryChart.vue'
@@ -80,7 +80,7 @@ async function load(more = false) {
     if (id === revision) busy.value = false
   }
 }
-watch([kind, target, () => device.value?.mac, blocked], () => {
+watch([kind, target, () => device.value?.mac, () => bindingKey(s), blocked], () => {
   ++revision
   busy.value = false
   rows.value = []

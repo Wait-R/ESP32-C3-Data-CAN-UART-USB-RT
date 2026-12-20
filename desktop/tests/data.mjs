@@ -3,9 +3,35 @@ import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {CanTracker, newCanState, hasReceipts} from '../src/engine/can.ts'
 import {decodeHistory, hasHistory, historyRequest, historyBlock} from '../src/engine/history.ts'
-import {crc, Decoder, concat, encode, hasRadioStatus, op, packCan, radioStatus, snapshot, uart7, Uart7Decoder} from '../src/engine/codec.ts'
+import {crc, Decoder, concat, encode, gate, managementBody, supportsManagement, hasRadioStatus, op, packCan, radioStatus, snapshot, uart7, Uart7Decoder} from '../src/engine/codec.ts'
 import {fileLimits, filePlan} from '../src/engine/file.ts'
 import {Capture, Samples, Integrity, checksum, compose, encoder, hex, unhex, parseFrame, saveTrace, loadTrace, checkParser} from '../src/data.ts'
+
+test('2.2 management envelope addresses a confirmed peer, little endian generation and raw MAC',()=>{
+  const b=new Uint8Array(140)
+  b.set([0x34,0xAB],38)
+  b.set([2,0,0,1,0xfe,0xff],58)
+  const local=snapshot(b).status
+  const peer={mac:'02:00:00:01:FE:FF'}
+  assert.equal(local.binding,0xAB34)
+  const identity=Uint8Array.of(0x34,0xAB,2,0,0,1,0xfe,0xff)
+  const body=(op,data)=>managementBody(op,data,local,peer)
+  assert.deepEqual(body(op.enter,gate),gate)
+  for(let kind=op.read;kind<=op.history;kind++){
+    if(kind===op.start)continue
+    assert.deepEqual(body(kind,new Uint8Array()),gate)
+  }
+  for(const [k,data] of [[op.apply,new Uint8Array(104)],[op.start,Uint8Array.of(2)],[op.history,historyRequest(1,1,99)]]){
+    assert.deepEqual(body(k,data),concat(gate,identity,data))
+    assert.throws(()=>managementBody(k,data,local,null),/身份/)
+    assert.throws(()=>managementBody(k,data,{...local,peer:'01'},peer),/身份/)
+  }
+  assert.deepEqual(body(op.apply,new Uint8Array(52)),concat(gate,new Uint8Array(52)))
+  assert.deepEqual(body(op.history,historyRequest(1,0,0)),concat(gate,historyRequest(1,0,0)))
+  assert.throws(()=>body(op.can,new Uint8Array(14)))
+  for(const version of ['2.1.0','2.0.6','3.0.0','2.2.x']) assert.equal(supportsManagement(version),false)
+  for(const version of ['2.2.0','2.2.1','2.10.0']) assert.equal(supportsManagement(version),true)
+})
 
 test('history queries require a stable configuration session, correct side and firmware version',()=>{
   const s={state:'open',mode:'config',status:{fw:'2.1.0',linked:true,peer:'B'},remote:{fw:'2.1.0',mac:'B'}}
