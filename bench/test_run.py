@@ -35,6 +35,8 @@ class Board:
     def __init__(self, i):
         self.i = i
         self.mac = MAC[i]
+        self.firmware = (0x20, 6)
+        self.history_flags = 1
         self.cfg = H.C3Config(mode=6, name="node" + str(i), can=(250000, 100000)[i])
         self.initial = self.cfg
         self.active = self.cfg
@@ -64,7 +66,7 @@ class Board:
         raw = bytearray(make_snapshot_raw(self.cfg, mac=self.mac, peer=self.other.mac, flags=flags,
                                           rx=(10 + self.payload_bytes) & 0xffffffff,
                                           tx=(20 + self.payload_bytes) & 0xffffffff))
-        raw[71] = 6
+        raw[70:72] = bytes(self.firmware)
         return bytes(raw)
 
     def rate(self):
@@ -145,6 +147,14 @@ class Board:
             result = self.rate()
             if self.active.mode == self.other.active.mode == 3:
                 result += self.other.rate()
+        elif op == H.CMD_HISTORY:
+            remote, kind, before = struct.unpack("<BBI", f.body)
+            if self.firmware < (0x21, 0) or remote or before or kind not in H.HISTORY_KINDS:
+                raise AssertionError("unexpected history request")
+            life = kind == H.HISTORY_LIFETIME
+            result = struct.pack("<BBBBI", 1, kind, int(life), self.history_flags, 0)
+            if life:
+                result += struct.pack("<4xI4xIQ136x", 10 + self.i, 3, (1 << 33) + self.i)
         elif op != 12:
             raise AssertionError(f"unexpected command {op}")
         self.rx += H.encode_frame(op | 128, f.seq, b"\x00" + result)
@@ -185,6 +195,24 @@ class RigTests(unittest.TestCase):
             self.rig.run("can")
         self.assertFalse(self.a.applies or self.b.applies)
         self.assert_restored()
+
+    def test_210_still_verifies_rate_and_queued_stats(self):
+        for board in (self.a, self.b):
+            board.firmware = (0x21, 0)
+        with patch.object(self.rig, "stats_burst", wraps=self.rig.stats_burst) as burst:
+            self.rig.run("can")
+            burst.assert_called_once_with()
+        for board in (self.a, self.b):
+            self.assertIn(H.CMD_RATE, board.commands)
+            self.assertNotIn(H.CMD_HISTORY, board.commands)
+        self.assert_restored()
+
+    def test_preflight_rejects_incompatible_versions(self):
+        for fw in ((0x20, 4), (0x20, 5), (0x22, 0), (0x30, 6)):
+            self.a.firmware = fw
+            with self.subTest(fw=fw), self.assertRaisesRegex(R.CheckFailed, "固件版本"):
+                self.rig.run("radio")
+            self.assertFalse(self.a.applies or self.b.applies)
 
     def test_apply_persisted_with_lost_reply(self):
         self.a.lost_reply = True

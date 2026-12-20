@@ -32,6 +32,12 @@ CMD_STOP = 12
 CMD_PING = 13
 CMD_TEST = 14
 CMD_RATE = 15
+CMD_HISTORY = 16
+HISTORY_EVENTS = 1
+HISTORY_TRENDS = 2
+HISTORY_CAN = 3
+HISTORY_LIFETIME = 4
+HISTORY_KINDS = (HISTORY_EVENTS, HISTORY_TRENDS, HISTORY_CAN, HISTORY_LIFETIME)
 
 TYPE_USB_DATA = 32
 TYPE_CAN_FRAME = 33
@@ -403,6 +409,49 @@ FLAG_NAMES = ("synced", "pairing", "temp_alarm", "hot", "locked", "config_via_us
 
 
 @dataclass(frozen=True)
+class HistoryPage:
+    flags: int
+    next_before: int
+    records: tuple[bytes, ...]
+
+
+def history_request(kind: int, *, remote: bool = False, before: int = 0) -> bytes:
+    if (type(kind) is not int or kind not in HISTORY_KINDS or type(remote) is not bool
+            or type(before) is not int or not 0 <= before <= 0xFFFFFFFF
+            or (kind == HISTORY_LIFETIME and before)):
+        raise ValueError("历史类别、目标或游标无效")
+    return struct.pack("<BBI", int(remote), kind, before)
+
+
+def parse_history_page(data: bytes, kind: int, *, before: int = 0) -> HistoryPage:
+    """命令 16 去结果码后的数据。先核对页头，再独立核对每条日志的 CRC 和次序。"""
+    if len(data) < 8:
+        raise ValueError("历史页头不完整")
+    version, received, count, flags, cursor = struct.unpack_from("<BBBBI", data)
+    if version != 1 or kind not in HISTORY_KINDS or received != kind or flags & ~3:
+        raise ValueError("历史页版本、类别或状态不符")
+    if kind == HISTORY_LIFETIME:
+        # 生命周期实时快照只校验外层协议帧，末尾字节保留。
+        if before or cursor or count != 1 or len(data) != 168:
+            raise ValueError("生命周期快照长度、数量或游标不符")
+        return HistoryPage(flags, 0, (data[8:],))
+    if count > 8 or len(data) != 8 + 32 * count:
+        raise ValueError("历史记录数量或长度不符")
+    rows = tuple(data[i:i+32] for i in range(8, len(data), 32))
+    previous = before
+    for row in rows:
+        if zlib.crc32(row[:28]) != struct.unpack_from("<I", row, 28)[0]:
+            raise ValueError("历史记录 CRC 不符")
+        seq = struct.unpack_from("<I", row)[0]
+        if not seq or (previous and not 0 < (previous - seq) % (1 << 32) < (1 << 31)):
+            raise ValueError("历史记录序号无效、重复或乱序")
+        previous = seq
+    if cursor and (not rows or cursor != previous):
+        raise ValueError("历史分页游标不符")
+    return HistoryPage(flags, cursor, rows)
+
+
+@dataclass(frozen=True)
 class HistoryEvent:
     code: int
     seconds: int  # 开机以来的秒数（boot ticks）
@@ -454,6 +503,8 @@ class Snapshot:
     def baud(self) -> int: return self.cfg.baud
     @property
     def fw(self) -> str: return f"{self.fw_major}.{self.fw_minor}.{self.fw_patch}"
+    @property
+    def fw_version(self) -> tuple[int, int, int]: return self.fw_major, self.fw_minor, self.fw_patch
 
     @property
     def flag_bits(self) -> tuple[bool, ...]:

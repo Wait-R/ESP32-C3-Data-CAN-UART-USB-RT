@@ -8,6 +8,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -66,6 +67,41 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(frames, [H.Frame(33, 2, b"x")])
         self.assertEqual(raw, b"")
         self.assertEqual(disc, len(b"junk") + len(bad) + len(b"tail"))
+
+
+class HistoryTests(unittest.TestCase):
+    @staticmethod
+    def row(seq):
+        body = struct.pack("<III16x", seq, 2, 34)
+        return body + struct.pack("<I", zlib.crc32(body))
+
+    def test_history_page_crc_cursor_and_wrap(self):
+        self.assertEqual(H.history_request(2, remote=True, before=0x12345678),
+                         bytes.fromhex("01 02 78 56 34 12"))
+        rows = (self.row(1), self.row(0xFFFFFFFF))
+        raw = struct.pack("<BBBBI", 1, 2, 2, 1, 0xFFFFFFFF) + b"".join(rows)
+        page = H.parse_history_page(raw, 2, before=2)
+        self.assertEqual((page.records, page.next_before, page.flags), (rows, 0xFFFFFFFF, 1))
+        with self.assertRaises(ValueError):
+            H.parse_history_page(raw, 2, before=1)
+        for bad in (raw[:7], raw[:-1], raw + b"x", raw[:1] + b"\x01" + raw[2:],
+                    raw[:4] + bytes(4) + rows[1] + rows[0], raw[:8] + rows[1] * 2,
+                    raw[:8] + self.row(0) + rows[1], raw[:4] + b"\x01" + raw[5:],
+                    raw[:9] + b"\x01" + raw[10:]):
+            with self.subTest(data=bad), self.assertRaises(ValueError):
+                H.parse_history_page(bad, 2)
+
+    def test_history_lifetime_is_one_unpaged_snapshot(self):
+        with self.assertRaises(ValueError):
+            H.history_request(3, remote=2)
+        for kind, before in ((0, 0), (5, 0), (1, -1), (2, 1 << 32), (4, 1)):
+            with self.assertRaises(ValueError):
+                H.history_request(kind, before=before)
+        page = struct.pack("<BBBBI", 1, 4, 1, 1, 0) + bytes(160)
+        self.assertEqual(H.parse_history_page(page, 4).records, (bytes(160),))
+        for bad in (page[:-1], page[:2] + b"\x02" + page[3:], page[:4] + b"\x01" + page[5:]):
+            with self.assertRaises(ValueError):
+                H.parse_history_page(bad, 4)
 
 
 class ConfigTests(unittest.TestCase):

@@ -1,6 +1,7 @@
 """Run against the C host simulator built by device/tests/run.ps1. No USB access."""
 import argparse
 from pathlib import Path
+import struct
 import subprocess
 
 import hwlib as H
@@ -15,6 +16,9 @@ def exercise(executable):
 
     command(H.CMD_ENTER, H.GATE)
     command(H.CMD_READ)
+    for remote in (False, True):
+        for kind in H.HISTORY_KINDS:
+            command(H.CMD_HISTORY, H.history_request(kind, remote=remote))
     for preset in H.RADIO_MODES:
         a, b = H.wireless_configs(3, radio=preset)
         command(H.CMD_APPLY, a.pack() + b.pack())
@@ -36,6 +40,8 @@ def exercise(executable):
     # The simulator maps F to a failed TWAI completion with a missing ACK.
     command(H.TYPE_CAN_FRAME, H.CanFrame(0x1ABCDE, ext=True, rtr=True, dlc=5).encode_body(), "F")
     command(H.CMD_ENTER, H.GATE)
+    command(H.CMD_HISTORY, H.history_request(H.HISTORY_CAN))
+    command(H.CMD_HISTORY, H.history_request(H.HISTORY_LIFETIME))
     command(H.CMD_APPLY, H.local_config(6, listen=1).pack())
     command(H.CMD_LEAVE)
     command(H.TYPE_CAN_FRAME, H.CanFrame(0x123).encode_body())
@@ -71,12 +77,34 @@ def exercise(executable):
         data = reply.body[1:]
         if op == H.CMD_READ:
             snaps = H.parse_snapshots(data)
+            check(all(s.fw_version >= (2, 1, 0) for s in snaps), "需要重新编译 2.1 模拟固件")
             if config.mode == 6:
                 check(not snaps.remote and snaps.local.cfg == config and snaps.local.config_via_usb
                       and snaps.local.radio_on is False, "M06 本机 USB 及射频状态不符")
             else:
                 check(snaps.remote and all(s.cfg == H.C3Config() and s.synced for s in snaps),
                       "默认配置或关联状态不符")
+        elif op == H.CMD_HISTORY:
+            remote, kind, before = struct.unpack("<BBI", body)
+            page = H.parse_history_page(data, kind, before=before)
+            check(page.flags == 1, f"历史存储不可用或异常，端 {remote}，类别 {kind}")
+            if kind == H.HISTORY_EVENTS:
+                check(any(row[12] == 26 for row in page.records), "缺少启动事件")
+            if kind == H.HISTORY_TRENDS:
+                check(page.records, "进入配置后没有趋势窗口")
+                # --pipe leaves the ADC unsampled and supplies a stable radio link.
+                trend = struct.unpack_from("<hhhbbbB", page.records[0], 12)
+                check(trend == (-32768, -32768, -32768, -53, -53, -53, 100),
+                      f"无效温度或无线质量汇总异常 {trend}")
+            if kind == H.HISTORY_CAN:
+                faults = sorted((row[12], struct.unpack_from("<I", row, 20)[0]) for row in page.records)
+                expected = [(19, 1), (25, 1)] if config.mode == 6 else []
+                check(faults == expected, f"CAN 故障记录不符 {faults}")
+            if kind == H.HISTORY_LIFETIME:
+                life = page.records[0]
+                check(struct.unpack_from("<I", life, 4)[0] > 0, "生命周期启动次数为零")
+                expected = (1, 1) if config.mode == 6 else (0, 0)
+                check(struct.unpack_from("<QQ", life, 88) == expected, "生命周期 CAN 成功或失败计数不符")
         elif op == H.CMD_APPLY:
             config = H.C3Config.from_bytes(body[:52])
         elif op == H.CMD_RATE:
@@ -100,7 +128,8 @@ def exercise(executable):
           and [row.seq for row in rows] == tickets
           and all(row.type == H.TYPE_CAN_STATS and H.parse_can_stats(row.body).values == counts.values
                   for row in rows), "批量统计回复有遗漏、错序或计数变化")
-    print(f"PASS {len(script) + len(tickets)} exchanges, four radio profiles, M06 and 16 queued stats")
+    print(f"PASS {len(script) + len(tickets)} exchanges, two-node history, four radio profiles, "
+          "M06 CAN faults and 16 queued stats")
 
 
 if __name__ == "__main__":

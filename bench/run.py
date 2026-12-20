@@ -144,12 +144,27 @@ class Rig:
               f"{label} 请预先设为 M06，使用原生 USB，等待无线关闭后再试")
         check(snap.temp is not None and not (snap.hot or snap.temp_alarm or snap.pairing),
               f"{label} 温度或配对状态异常")
-        if snap.fw_patch >= 6:
+        if snap.fw_version >= (2, 0, 6):
             status = self.ports[i].command(H.CMD_RATE)
             check(len(status) == 4, f"{label} M06 无线状态长度异常 {status.hex(' ')}")
             active, target, flags, saved = status
             check((active, target, self.rate_flags(label, flags), saved) == (0, 0, 0, snap.cfg.radio),
                   f"{label} M06 无线状态、故障标志或预设异常 {status.hex(' ')}")
+
+    def check_history(self, i):
+        label = "AB"[i]
+        pages = {}
+        for kind in H.HISTORY_KINDS:
+            data = self.ports[i].command(H.CMD_HISTORY, H.history_request(kind))
+            page = H.parse_history_page(data, kind)
+            check(page.flags & 1, f"{label} 历史持久化不可用，请核对 2.1 分区表")
+            check(not (page.flags & 2), f"{label} 历史存储异常，类别 {kind}")
+            pages[kind] = page.records
+        boots, lost, seconds = struct.unpack_from("<I4xIQ", pages[H.HISTORY_LIFETIME][0], 4)
+        check(boots, f"{label} 启动次数异常")
+        self.log.info("历史诊断", side=label, boot_count=boots, lifetime_s=seconds,
+                      lost_records=lost, events_page=len(pages[H.HISTORY_EVENTS]),
+                      trends_page=len(pages[H.HISTORY_TRENDS]), can_page=len(pages[H.HISTORY_CAN]))
 
     def prepare(self, suite):
         check(self.macs[0] != self.macs[1], "两端身份重复")
@@ -160,9 +175,11 @@ class Rig:
                               mac=snap.mac, peer=snap.peer, firmware=snap.fw, config=snap.cfg,
                               temp_c=snap.temp, peak_c=snap.max_temp, flags=snap.flag_names,
                               history=snap.history, errors=snap.errors, drops=snap.drops)
-                check((snap.fw_major, snap.fw_minor) == (2, 0)
-                      and snap.fw_patch >= (6 if suite == "radio" else 5), "固件版本不支持此测试")
+                minimum = (2, 0, 6) if suite == "radio" else (2, 0, 5)
+                check(minimum <= snap.fw_version < (2, 2, 0), "固件版本不支持此测试")
                 self.check_local(i, snap)
+                if suite == "check" and snap.fw_version >= (2, 1, 0):
+                    self.check_history(i)
                 self.baseline.append(snap)
                 self.current.append(snap.cfg)
             port.set_wire_mode("can")
@@ -313,10 +330,10 @@ class Rig:
 
         for i in (0, 1):
             self.apply(i, replace(self.current[i], can=500000))
-        if all(s.fw_patch >= 6 for s in self.baseline):
+        if all(s.fw_version >= (2, 0, 6) for s in self.baseline):
             self.stats_burst()
         else:
-            self.log.skip("连续统计查询", "两端均需 2.0.6 或更新的 2.0.x 固件")
+            self.log.skip("连续统计查询", "两端均需 2.0.6 及以上的 2.0.x 或 2.1.x 固件")
         before = self.counters()
         for ext, ident, n in ((False, 0x111, 0), (False, 0x222, 4), (False, 2047, 8),
                               (True, 0x18FF0100, 0), (True, 0x1FFFFFFF, 1), (True, 0x18FF0200, 8)):

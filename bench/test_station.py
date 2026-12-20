@@ -88,6 +88,27 @@ class StationTests(unittest.TestCase):
         self.assertEqual(self.b.commands[-1], 4)
         self.assertEqual(self.report()["records"][-1]["status"], "FAIL")
 
+    def test_mixed_preflight_history_and_64_bit_lifetime(self):
+        self.b.firmware = (0x21, 0)
+        self.assertEqual(S.main(["check", *self.ids]), 0)
+        self.assertEqual(self.a.commands, [1, 2, 15, 4])
+        self.assertEqual(self.b.commands, [1, 2, 15, 16, 16, 16, 16, 4])
+        rows = [r for r in self.report()["records"] if r["name"] == "历史诊断"]
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual((r["side"], r["boot_count"], r["lifetime_s"], r["lost_records"]),
+                         ("B", 11, (1 << 33) + 1, 3))
+
+    def test_history_failure_stops_preflight_and_leaves_config(self):
+        self.a.firmware = (0x21, 0)
+        for flags in (0, 3):
+            self.a.history_flags = flags
+            self.a.commands.clear()
+            with self.subTest(flags=flags):
+                self.assertEqual(S.main(["check", *self.ids]), 1)
+                self.assertEqual(self.a.commands, [1, 2, 15, 16, 4])
+                self.assertFalse(self.b.commands)
+
     def test_can_load_checks_both_unchanged_boards(self):
         for board in (self.a, self.b):
             board.preset(can=500000)
