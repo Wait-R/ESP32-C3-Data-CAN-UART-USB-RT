@@ -59,13 +59,13 @@ uint32_t checksum(const void *buf, size_t n)
  * 同一次启动的同一秒按事件码去重，交错出现的其他事件不影响去重。
  * 丢弃与错误计数始终独立累加。
  */
-void event(unsigned ev)
+static void counted_event(unsigned ev, unsigned code, unsigned count)
 {
     // CAN 分类次数在 can_count() 记录，此处仅保留原短快照。
     if (ev <= PAIR_TIMEOUT)
-        history_event(ev, 1);
+        history_event(code, count);
     uint8_t *a = g.stats.history;
-    uint32_t seconds = g.history.seconds + age(g.history.second_at) / 1000;
+    uint32_t seconds = history_seconds();
     if (seconds != g.event_second) {
         g.event_second = seconds;
         g.event_mask = 0;
@@ -78,6 +78,11 @@ void event(unsigned ev)
     memmove(a + 5, a, 35);
     a[0] = ev;
     wr32(a + 1, seconds);
+}
+
+void event(unsigned ev)
+{
+    counted_event(ev, ev, 1);
 }
 
 /**
@@ -108,7 +113,7 @@ void c3_fault(unsigned drops, unsigned errors, uint32_t now)
     g.stats.errors += errors;
     lost(drops, OVERFLOW);
     if (errors) {
-        event(IO_ERROR);
+        counted_event(IO_ERROR, IO_ERROR, errors);
         g.blink = now;
     }
 }
@@ -126,7 +131,10 @@ void c3_can_fault(C3CanFault kind, unsigned count, uint32_t now)
         g.stats.drops += count;
     else
         g.stats.errors += count;
-    event(kind < C3_CAN_OTHER ? PAIR_TIMEOUT + 1 + kind : IO_ERROR);
+    if (kind < C3_CAN_OTHER)
+        event(PAIR_TIMEOUT + 1 + kind);
+    else
+        counted_event(IO_ERROR, IO_ERROR, count);
     g.dirty = true;
 }
 
@@ -228,11 +236,11 @@ void purge(bool rotate)
         lost(g.up[(g.first + i) % UP].kind == BYTES ? g.up[(g.first + i) % UP].n : 1, PURGED);
     for (unsigned i = 0; i < g.local_uart.used; i++) {
         Block *d = &g.up[(g.local_uart.out + i) % UP];
-        lost(d->n - d->off, PURGED);
+        lost(output_remaining(d), PURGED);
     }
     for (unsigned i = 0; i < g.output.used; i++) {
         Block *d = &g.down[(g.output.out + i) % DOWN];
-        lost(d->n - d->off, PURGED);
+        lost(output_remaining(d), PURGED);
     }
     g.count = g.first = 0;
     g.output = g.local_uart = (OutputCursor){0};
@@ -405,7 +413,9 @@ static void invalidate_temperature(unsigned failure)
 void c3_temperature_fault(uint32_t now)
 {
     invalidate_temperature(IO_ERROR);
-    c3_fault(0, 1, now);
+    g.now = g.blink = now;
+    ++g.stats.errors;
+    counted_event(IO_ERROR, HIST_ADC, 1);
 }
 
 /**

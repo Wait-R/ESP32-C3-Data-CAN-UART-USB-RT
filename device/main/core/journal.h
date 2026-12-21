@@ -25,7 +25,9 @@ typedef struct {
     uint16_t slot;   /**< 最新记录的物理槽号。 */
     uint16_t span;   /**< 可回查的槽数，包含损坏和撕裂的空洞。 */
     uint8_t kind;
-    bool rescan;
+    bool rescan, damaged;
+    uint32_t uncertain; /**< 写入结果未确认的序号，重扫时核对是否已生效。 */
+    uint32_t skipped[8]; /**< 本次启动已隔离的扇区，最多 256 个。 */
 } Journal;
 
 /** kind 1=事件、2=趋势（独立分区）、3=CAN、4=寿命。io 在使用期间须始终有效。 */

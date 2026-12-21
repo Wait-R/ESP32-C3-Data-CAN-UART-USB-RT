@@ -82,7 +82,7 @@ static void report_bus(uint32_t now)
     // polls. Only another explicit recover() can produce a second completion.
     bool resumed = atomic_exchange(&recovery_complete, 0) && recovering;
     if (resumed) {
-        c3_can_recovered();
+        c3_can_recovered(now);
         recovering = false;
     }
     // 先记失败帧数，最后记控制器给出的具体原因。

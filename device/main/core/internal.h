@@ -356,6 +356,11 @@ static inline uint32_t age(uint32_t then)
 {
     return g.now - then;
 }
+/** 检测新事件发生时，主循环可能还未结算这一秒。 */
+static inline uint32_t history_seconds(void)
+{
+    return g.history.seconds + age(g.history.second_at) / 1000;
+}
 /** @brief 判断 32 位时间戳 time 是否已到期（有符号差值处理回绕）。 */
 static inline bool due(uint32_t time)
 {
@@ -418,6 +423,7 @@ bool air(unsigned k, uint32_t seq, const uint8_t *body, unsigned n);
 void radio_tick(void);
 /** @brief 推进输入解析超时、管理应答写出和下行队列输出。 */
 void wire_tick(void);
+unsigned output_remaining(const Block *d);
 bool valid_can(const uint8_t *body, unsigned n);
 bool can_enqueue(unsigned port, const uint8_t *body, unsigned n, uint16_t ticket);
 void can_usb(uint8_t kind, uint16_t ticket, const uint8_t *body, unsigned n);

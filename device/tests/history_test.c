@@ -131,7 +131,7 @@ static void storms(void)
         c3_tick(now);
     }
     assert(A.log_writes <= 3);
-    c3_can_recovered();
+    c3_can_recovered(now);
     c3_can_rx_lost(9, now);
     enter();
     uint8_t *p = page(0, HIST_CAN, 0);

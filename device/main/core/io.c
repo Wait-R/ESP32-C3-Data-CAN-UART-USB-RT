@@ -123,6 +123,17 @@ static void pop(OutputCursor *q, unsigned capacity)
     q->used--;
 }
 
+// Only downstream USB frames have started set. Offset includes the header
+// and possibly CRC. Base accounting on the block, not on a new configuration.
+unsigned output_remaining(const Block *d)
+{
+    if (!d->started)
+        return d->n - d->off;
+    unsigned payload = d->n - 18;
+    unsigned sent = d->off <= 14 ? 0 : d->off - 14;
+    return sent < payload ? payload - sent : 0;
+}
+
 /**
  * @brief 把一块业务负载放入目标端口的输出队列或本地回环。
  *
@@ -191,10 +202,10 @@ bool deliver(uint8_t k, const uint8_t *b, unsigned n, unsigned src)
         if (d->off) {
             // Finish the partial frame, discard the oldest complete one instead.
             Block *next = &slots[(q->out + 1) % capacity];
-            lost(next->n, OVERFLOW);
+            lost(output_remaining(next), OVERFLOW);
             *next = *d;
         } else
-            lost(d->n, OVERFLOW);
+            lost(output_remaining(d), OVERFLOW);
         pop(q, capacity);
     }
     Block *d = &slots[(q->out + q->used++) % capacity];
@@ -474,8 +485,8 @@ static void drain(OutputCursor *q, Block *slots, unsigned capacity);
  * 每个 tick 每个独立队列最多输出 8 块数据。非可靠链路中等待超过 100 ms 且从未
  * 写出的块会丢弃。CAN 块交给平台发送，驱动忙时停止本轮；UART1/USB 块
  * 在首次写出前若需要协议封装，就先封好完整帧并置 started（长度和 CRC
- * 此后不再变化，短写只重试同一段字节）。每块全部写完后累计实际业务
- * 字节数（扣除 18 字节封装开销）、更新活动时间并弹队。
+ * 此后不再变化，短写只重试同一段字节）。按每次写出的实际业务字节数
+ * 累计流量并更新活动时间，头尾不计。块全部写完后弹队。
  */
 void wire_tick(void)
 {
@@ -503,7 +514,7 @@ static void drain(OutputCursor *q, Block *slots, unsigned capacity)
     for (unsigned i = 0; i < 8 && q->used; i++) {
         Block *d = &slots[q->out];
         if (!cfg_now.reliable && !d->off && age(d->stamp) > 100) {
-            lost(d->n, OVERFLOW);
+            lost(output_remaining(d), OVERFLOW);
             pop(q, capacity);
             continue;
         }
@@ -512,12 +523,14 @@ static void drain(OutputCursor *q, Block *slots, unsigned capacity)
             d->n = seal_frame(d->data, d->kind, 0, d->n);
             d->started = true;
         }
+        unsigned before = output_remaining(d);
         d->off += g.h->write(d->port, d->data + d->off, d->n - d->off);
+        unsigned bytes = before - output_remaining(d);
+        g.tx += bytes;
+        if (bytes)
+            activity(bytes);
         if (d->off < d->n)
             break;
-        unsigned bytes = d->n - (framed(d->port) ? 18 : 0);
-        g.tx += bytes;
-        activity(bytes);
         pop(q, capacity);
     }
 }

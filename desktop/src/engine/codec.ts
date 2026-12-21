@@ -325,6 +325,8 @@ export const historyNames = [
   'CAN 发送丢弃',
   'CAN 非法帧',
   'CAN 发送取消',
+  'NTC 采样异常',
+  '寿命记录回退',
 ]
 export function snapshot(data: Uint8Array) {
   if (data.length < 140) throw Error('状态长度异常')

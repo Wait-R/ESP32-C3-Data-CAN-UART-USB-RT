@@ -51,8 +51,9 @@ void c3_can_rx_lost(unsigned count, uint32_t now)
     c3_fault(count, 1, now);
 }
 
-void c3_can_recovered(void)
+void c3_can_recovered(uint32_t now)
 {
+    g.now = now;
     can_count(CAN_RECOVERED, 1);
 }
 

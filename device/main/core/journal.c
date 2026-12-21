@@ -69,8 +69,11 @@ static bool scan_sector(Journal *j, const Region *r, unsigned sector, bool probe
             bool found = false;
             for (unsigned i = 0; i < n; i++) {
                 const uint8_t *p = buf + i * r->width;
-                if (!valid(p, r->width))
+                if (!valid(p, r->width)) {
+                    if (!blank(p, r->width))
+                        j->damaged = true;
                     continue;
+                }
                 uint32_t seq = rd32(p);
                 if (!j->latest || (int32_t)(seq - j->latest) > 0) {
                     j->latest = seq;
@@ -90,7 +93,8 @@ static bool scan_sector(Journal *j, const Region *r, unsigned sector, bool probe
 
 static bool recover(Journal *j)
 {
-    Journal state = {.io = j->io, .kind = j->kind};
+    Journal state = {.io = j->io, .kind = j->kind, .uncertain = j->uncertain};
+    memcpy(state.skipped, j->skipped, sizeof state.skipped);
     const Region *r = &rings[j->kind - 1];
     unsigned per = SECTOR_BYTES / r->width;
     uint32_t oldest = 0;
@@ -133,15 +137,40 @@ bool journal_append(Journal *j, const void *record)
     unsigned slot = j->latest ? j->slot + 1 : 0;
     uint32_t seq = j->latest;
     uint8_t buf[JOURNAL_LIFE_BYTES], verify[JOURNAL_LIFE_BYTES];
-    for (;;) {
+    if (j->uncertain) {
+        // A lost verify read may follow a successful write. Only the exact
+        // outstanding record, at its attempted sequence, can finish a retry.
+        if (j->uncertain == j->latest) {
+            if (!j->io->read(j->io->ctx, offset(r, j->slot), verify, r->width))
+                return false;
+            if (!valid(verify, r->width) || rd32(verify) != j->uncertain) {
+                j->rescan = true;
+                return false;
+            }
+            j->uncertain = 0;
+            if (!memcmp(verify + 4, (const uint8_t *)record + 4, r->width - 8))
+                return true;
+        }
+        j->uncertain = 0;
+    }
+    // Keep sequence distance aligned with physical slots even across holes.
+    // A full quarantine must never wrap into the last good sector.
+    for (unsigned step = 0;; ++step, ++slot) {
+        if (step == capacity)
+            return false;
         if (++seq == 0)
             ++seq;
         if (slot == capacity)
             slot = 0;
+        unsigned sector = slot / per;
+        uint32_t mask = UINT32_C(1) << (sector % 32);
+        if (slot % per == 0 && j->latest && sector == j->slot / per)
+            return false;
+        if (j->skipped[sector / 32] & mask)
+            continue;
         if (slot % per == 0) {
-            // 首槽写坏后仍从首槽重试。即使擦除中途断电，也不会误用残留的后半扇区。
             if (!j->io->erase(j->io->ctx, offset(r, slot))) {
-                j->rescan = true;
+                j->skipped[sector / 32] |= mask;
                 return false;
             }
             break;
@@ -150,19 +179,24 @@ bool journal_append(Journal *j, const void *record)
             return false;
         if (blank(verify, r->width))
             break;
-        ++slot;
     }
     wr32(buf, seq);
     memcpy(buf + 4, (const uint8_t *)record + 4, r->width - 8);
     wr32(buf + r->width - 4, checksum(buf, r->width - 4));
     uint32_t addr = offset(r, slot);
-    if (!j->io->write(j->io->ctx, addr, buf, r->width) ||
-        !j->io->read(j->io->ctx, addr, verify, r->width) || memcmp(buf, verify, r->width)) {
-        // 写入可能已经生效，下一次访问前重新探测，不能重复编程同一槽。
+    bool written = j->io->write(j->io->ctx, addr, buf, r->width);
+    bool checked = j->io->read(j->io->ctx, addr, verify, r->width);
+    bool mismatch = checked && memcmp(buf, verify, r->width);
+    if (!written || !checked || mismatch) {
+        if (mismatch) {
+            unsigned sector = slot / per;
+            j->skipped[sector / 32] |= UINT32_C(1) << (sector % 32);
+        }
+        j->uncertain = seq;
         j->rescan = true;
         return false;
     }
-    unsigned span = j->span + distance(seq, j->latest);
+    unsigned span = j->latest ? j->span + distance(seq, j->latest) : 1;
     unsigned available = capacity - per + slot % per + 1;
     j->span = span < available ? span : available;
     j->slot = slot;
