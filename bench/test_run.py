@@ -91,8 +91,13 @@ class Board:
             self.stats[0] += 1
             self.stats[status + 1] += 1
             self.stats[6] += status
-            self.other.stats[3] += 1
-            self.other.rx += H.encode_frame(33, 0, f.body)
+            if status:
+                # A two-node listen-only bus has no ACK source. The sender
+                # fails and its error flag corrupts the frame for the listener.
+                self.other.stats[8] += 1
+            else:
+                self.other.stats[3] += 1
+                self.other.rx += H.encode_frame(33, 0, f.body)
         self.rx += H.encode_frame(34, f.seq, bytes([status]))
 
     def echo(self, raw, payload_size):
@@ -415,6 +420,19 @@ class RigTests(unittest.TestCase):
         self.assertEqual(self.b.stats[14] - 33, 6)
         self.assertEqual(self.a.stats[6] - 33, 5)
         self.assertEqual(self.b.stats[5] - 33, 1)
+        self.assertEqual(self.b.stats[8] - 33, 5)
+        self.assertEqual(self.b.stats[3] - 33, 38)
+        self.assertEqual(self.a.stats[3] - 33, 14)
+
+    def test_failed_send_delivering_frame_is_rejected(self):
+        self.rig.prepare("can")
+        tx = H.CanFrame(0x123, b"Hi")
+        ticket = self.rig.ports[0].seq + 1
+        failed = [H.CanReceipt(ticket, 1)]
+        rows = [(failed, []), ([], [tx])]
+        with patch.object(self.rig, "capture", return_value=rows), \
+                self.assertRaisesRegex(R.CheckFailed, "对端 CAN 帧"):
+            self.rig.can_send(0, [tx], status=1)
 
     def test_all_uart_paths(self):
         self.a.preset(reliable=0)

@@ -324,7 +324,9 @@ class Rig:
         check(not src_frames and not dst_receipts, "数据帧或回执来自错误端口")
         check([(r.seq, r.code) for r in src_receipts] == [(t, status) for t in tickets],
               f"{'AB'[src]} 回执缺失、重复、乱序或状态不符，期望状态 {status}")
-        expected = [] if status == 2 else [(0, f.wire_key) for f in frames]
+        # A rejected local send (02) and a failed bus send (e.g. no ACK in a
+        # two-node bus whose peer is listen-only, 01) must not deliver data.
+        expected = [(0, f.wire_key) for f in frames] if status == 0 else []
         check([(f.seq, f.wire_key) for f in dst_frames] == expected,
               "对端 CAN 帧缺失、重复、乱序、序号或内容不符")
 
@@ -375,8 +377,8 @@ class Rig:
         for i in range(5):
             self.can_send(0, [H.CanFrame(0x5A5+i, bytes([i])*6, ext=bool(i % 2))], status=1)
         self.compare_stats(before, [dict(submitted=5, tx_fail=5, ack_error=5),
-                                    dict(tx_lost=1, received=5)])
-        self.log.pass_("仅 B 监听，拒发码 02，A 五次均为 01，B 标准与扩展帧内容一致")
+                                    dict(tx_lost=1, format_error=5)])
+        self.log.pass_("仅 B 监听：拒发码 02，A 五次均为 01，B 不交付无 ACK 的帧并计格式错误")
 
     def check_profiles(self, selected):
         data = self.ports[0].command(H.CMD_RATE)
