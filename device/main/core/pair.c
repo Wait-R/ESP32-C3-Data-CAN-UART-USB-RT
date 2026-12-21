@@ -87,7 +87,9 @@ void disconnect_peer(void)
         return;
     ++g.binding;
     memset(&g.pair, 0, sizeof g.pair);
-    g.linked = g.guest = g.remote_hot = g.link_timed_out = false;
+    if (g.guest)
+        end_guest();
+    g.linked = g.synced = g.peer_host = g.remote_hot = g.link_timed_out = false;
     g.seen = 0;
     purge(true);
     configure_radio();

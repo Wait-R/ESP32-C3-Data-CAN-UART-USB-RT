@@ -2,7 +2,7 @@
  * @file link.c
  * @brief ESP-NOW 点对点链路层：代次同步、可靠业务、心跳、测试与远端配置 RPC。
  *
- * 无线帧由 20 字节头加负载组成。普通单播消息类型为 1～9，广播类型为
+ * 无线帧由 20 字节头加负载组成。普通单播消息类型为 1～11，广播类型为
  * 128 以上的配对和变更消息。双方通过本端代次（epoch）和对端已见代次（seen）
  * 确认缓存代次：本端清空队列并更新代次后，只有看到对端在帧头回显新代次
  * 才认为同步完成。普通丢包只在原序号上重传，不推进代次；只有配置切换、
@@ -10,11 +10,13 @@
  */
 #include "internal.h"
 
+enum { AIR_VERSION = 3 };
+
 /**
  * @brief 组装并提交一帧 ESP-NOW 报文。
  *
  * 20 字节无线头布局：
- * - [0..2] 固定 C3 4C 02；[3] 消息类型；
+ * - [0..2] 固定 C3 4C 03；[3] 消息类型；
  * - [4..7] 本端 epoch；[8..11] 本端已见对端 epoch；[12..15] 消息序号；
  * - [16] bit0 本端管理、bit1 过温、bit2 已被对端管理、bit3 切换延迟、bit7 支持变更确认。
  * - [17] 低 7 位为业务模式，最高位为 usb_end；
@@ -35,7 +37,7 @@ bool air(unsigned k, uint32_t seq, const uint8_t *body, unsigned n)
 {
     if (!g.radio_on || g.busy || n > C3_MTU - HEAD)
         return false;
-    uint8_t p[C3_MTU] = {0xc3, 0x4c, 2, (uint8_t)k};
+    uint8_t p[C3_MTU] = {0xc3, 0x4c, AIR_VERSION, (uint8_t)k};
     wr32(p + 4, g.epoch);
     wr32(p + 8, g.seen);
     wr32(p + 12, seq);
@@ -119,11 +121,7 @@ static void remote_state(const uint8_t *p)
         unsigned ms = rd16(p + 18);
         g.guest_end = g.now + (ms > 60000 ? 60000 : ms);
     } else if (!host && g.guest) {
-        g.guest = false;
-        g.reply_n = 0;
-        g.active_test = false;
-        g.delayed = true;
-        g.deadline = g.now + 110;
+        end_guest();
         if (!changed)
             purge(false);
     }
@@ -137,7 +135,7 @@ static void remote_state(const uint8_t *p)
  *
  * 先校验长度、固定头、版本并过滤本端 MAC；广播配对和单播试连类型直接
  * 交给 pair_rx()，试连期间丢弃其他所有业务。普通帧要求已绑定且发送方
- * 等于绑定对端，类型必须在 HEART～PONG 之间。
+ * 等于绑定对端，类型必须在 HEART～PONG 之间。代次探测和回显仅单播。
  *
  * 从断线恢复时记录 RECOVERED 和测试重连时间，并把心跳时间回拨 1 秒；
  * 随后刷新 linked/contact/rssi 并调用 remote_state()。若对端尚未回显
@@ -155,7 +153,7 @@ void c3_receive(const uint8_t mac[6], const uint8_t *p, size_t n, int rssi, uint
     g.now = now;
     if (!g.radio_on)
         return;
-    if (n < HEAD || n > C3_MTU || p[0] != 0xc3 || p[1] != 0x4c || p[2] != 2 || !rd32(p + 4) ||
+    if (n < HEAD || n > C3_MTU || p[0] != 0xc3 || p[1] != 0x4c || p[2] != AIR_VERSION || !rd32(p + 4) ||
         !memcmp(mac, g.mac, 6))
         return;
     unsigned k = p[3];
@@ -165,17 +163,50 @@ void c3_receive(const uint8_t mac[6], const uint8_t *p, size_t n, int rssi, uint
         change_receive(mac, b, n);
         return;
     }
-    if (g.standalone && !g.pair.seeking && !g.pair.stage)
+    // A newly local host still answers epoch probes during the brief RF
+    // shutdown grace period so a guest can validate the release heartbeat.
+    if (g.standalone && !g.pair.seeking && !g.pair.stage && k != EPOCH_PROBE)
         return;
     if (k >= DISCOVER || k == TRIAL || k == TRIAL_OK) {
         if ((p[16] & 0x80) && !change_pending())
             pair_rx(mac, k, b, n);
         return;
     }
-    if (g.pair.trial || (g.standalone && (!g.pair.provisional || k != HEART)))
+    if (g.pair.trial || !g.nv.bound || memcmp(mac, g.nv.peer, 6))
         return;
-    if (!g.nv.bound || memcmp(mac, g.nv.peer, 6) || k < HEART || k > PONG)
+
+    // Epochs start at a random value on reboot. A numerically lower value may
+    // be legitimate, but a delayed DATA or even a full old HEART must never
+    // clear deduplication. Ask the current peer to echo a fresh challenge.
+    // An echo is single-use. No stale packet refreshes contact or guest state.
+    uint32_t seq = rd32(p + 12);
+    if (k == EPOCH_PROBE) {
+        if (!n && seq)
+            g.epoch_echo = seq;
         return;
+    }
+    if (g.standalone && (!g.pair.provisional || (k != HEART && k != EPOCH_ECHO)))
+        return;
+    if (k == EPOCH_ECHO) {
+        if (n || !g.epoch_probe || seq != g.epoch_probe)
+            return;
+        g.epoch_probe = 0;
+    } else {
+        if (k < HEART || k > PONG || (k == HEART && (n || seq)))
+            return;
+        if (!g.linked || rd32(p + 4) != g.seen) {
+            if (k == HEART && !g.epoch_probe) {
+                g.epoch_probe = g.h->random() | 1;
+                g.probe_at = g.now - 120;
+            }
+            return;
+        }
+        if (g.epoch_probe || rd32(p + 8) != g.epoch) {
+            if (k == HEART)
+                g.last_heart = g.now - 1000;
+            return;
+        }
+    }
     if (!g.linked) {
         if (g.test.kind && g.test.disconnects)
             g.test.reconnect = age(g.down_at);
@@ -191,7 +222,6 @@ void c3_receive(const uint8_t mac[6], const uint8_t *p, size_t n, int rssi, uint
     }
     if (!g.synced)
         return;
-    uint32_t seq = rd32(p + 12);
     if (k == REQUEST) {
         remote_req(seq, b, n);
         return;
@@ -318,6 +348,7 @@ static void standalone_tick(void)
         g.radio_on = g.linked = g.synced = g.peer_host = g.remote_hot = false;
         g.compatible = g.active_test = g.ack = false;
         g.seen = g.reply_n = 0;
+        g.epoch_probe = g.epoch_echo = 0;
         g.rssi = 0;
         g.active_rate = 0;
         return;
@@ -379,6 +410,14 @@ void radio_tick(void)
     }
     if (pair_tick())
         return;
+    if (g.epoch_echo && air(EPOCH_ECHO, g.epoch_echo, NULL, 0)) {
+        g.epoch_echo = 0;
+        return;
+    }
+    if (g.epoch_probe && age(g.probe_at) >= 120 && air(EPOCH_PROBE, g.epoch_probe, NULL, 0)) {
+        g.probe_at = g.now;
+        return;
+    }
     if (g.standalone) {
         standalone_tick();
         return;
@@ -407,7 +446,7 @@ void radio_tick(void)
             g.last_heart = g.now;
         return;
     }
-    if (!g.linked || !g.synced)
+    if (!g.linked || !g.synced || g.epoch_probe)
         return;
     if (g.req_n && !(g.req[0] == APPLY && g.req_n == CFG + 5 && g.change_reply) &&
         age(g.req_at) >= 100) {

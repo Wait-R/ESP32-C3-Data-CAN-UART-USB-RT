@@ -46,13 +46,15 @@ enum {
     PONG,       /**< 测试应答，回显探测序号。 */
     TRIAL,      /**< 配对试连帧（单播，使用临时密钥）。 */
     TRIAL_OK,   /**< 配对试连应答（单播）。 */
+    EPOCH_PROBE, /**< 10，使用随机序号向已绑定对端确认当前链路代次。 */
+    EPOCH_ECHO,  /**< 11，回显对端本次探测序号。 */
     DISCOVER = 128, /**< 广播：发现，负载为本端随机挑战。 */
     OFFER,      /**< 广播：候选应答，携带发现者挑战和是否主动寻找。 */
     INVITE,     /**< 广播：邀请，携带发起方公钥。 */
     PROOF,      /**< 广播：公钥确认，携带证明哈希前 10 字节。 */
     COMMIT,     /**< 广播：提交，携带证明哈希第 10～19 字节。 */
     ACCEPT,     /**< 广播：接受，携带证明哈希第 20～29 字节。 */
-    CHANGE      /**< 绑定或加密变更的认证确认，独立于单播密钥切换。 */
+    CHANGE      /**< 绑定或双端配置变更的认证确认，独立于单播密钥切换。 */
 };
 /** @brief 事件码；按 5 字节记录写入 Stats.history（事件码 + 开机秒数）。 */
 enum {
@@ -166,12 +168,12 @@ typedef struct {
     uint32_t crc;
 } Settings;
 
-enum { CHANGE_PAIR = 1, CHANGE_ENC = 2 };
+enum { CHANGE_PAIR = 1, CHANGE_CONFIG = 2 };
 enum { PREPARED = 1, DECIDED, ACCEPTED, COMMITTED, ABORTED, STANDBY };
 typedef struct {
     Settings before, next;
     uint32_t id;
-    uint8_t kind, phase, leader, reserved;
+    uint8_t kind, phase, leader, receipt_due; /**< 复用旧保留字节，本地模式切换待确认。 */
     uint32_t crc;
 } ChangeRecord;
 /**
@@ -244,9 +246,10 @@ typedef struct {
     Stats stats;    /**< 运行统计与事件历史。 */
     uint32_t event_second, event_mask;
     ChangeRecord change;
-    uint32_t change_start, change_at, radio_retry;
+    uint32_t change_start, change_at, radio_retry, receipt_at;
     uint32_t rollback_at;
     uint8_t rollback_phase;
+    bool receipt_retry; /**< 仅在本地模式待收回执时允许有限的自动重试。 */
     bool change_send, change_ready, change_reply, remote_v6, radio_fault;
     uint8_t active_rate;
     /**
@@ -293,7 +296,8 @@ typedef struct {
      * 已接收的最近序号、最近无线提交时间、未使用保留字段、
      * 最近提交帧的序号与类型、待确认序号。
      */
-    uint32_t epoch, seen, next_seq, last_seq, radio_at, probe_id, sent_seq, ack_seq;
+    uint32_t epoch, seen, next_seq, last_seq, radio_at, sent_seq, ack_seq;
+    uint32_t epoch_probe, epoch_echo, probe_at; /**< 代次验证挑战、待回显挑战、最近探测时间。 */
     uint8_t sent_kind; /**< 最近提交无线帧的类型，用于发送失败时判断是否 DATA。 */
     /** M05 不发送无线业务，复用 up 存储待写 UART 的块。切换模式时先清空全部队列。 */
     Block up[UP];
@@ -309,7 +313,7 @@ typedef struct {
     Parser parser[2]; /**< 输入解析缓存：0=UART1，1=USB。 */
     /**
      * 管理应答组装缓冲区（含 7 位编码膨胀）、待发远端配置请求
-     * （操作码+52 字节）、待发远端配置应答（操作码+结果码+快照或诊断页）。
+     * （操作码+52 字节+事务号）、待发远端配置应答（操作码+结果码+快照或诊断页）。
      */
     uint8_t answer[640], req[CFG + 5], reply[HISTORY_PAGE + 2];
     /** 应答总字节数、已写出字节数、待发应答长度、待发请求长度、请求编号。 */
@@ -318,7 +322,6 @@ typedef struct {
     uint8_t answer_port; /**< 管理应答写回的有线端口。 */
     /** 远端请求最近重发时间、请求开始时间、本端 RPC 序号、对端请求编号、应答写超时起点、待答 PONG 序号。 */
     uint32_t req_at, req_start, rpc, reply_id, last_cmd, pong;
-    C3Config pending; /**< 两端配置提交时暂存的本端新配置。 */
     TestState test;   /**< 链路测试状态。 */
     Pairing pair;     /**< 配对状态。 */
 } Node;
@@ -426,6 +429,8 @@ void can_purge(void);
 void control_tick(void);
 /** @brief 退出本端配置会话并延迟恢复有线配置。 */
 void leave_config(void);
+/** 结束远程受管会话并安排硬件更新。清队列与代次更新由调用者负责。 */
+void end_guest(void);
 /** @brief 处理无线配置主机发来的 READ/APPLY 配置请求并生成应答。 */
 void remote_req(uint32_t id, const uint8_t *data, unsigned n);
 /** @brief 处理被配置对端返回的 RPC 应答并完成本端提交。 */

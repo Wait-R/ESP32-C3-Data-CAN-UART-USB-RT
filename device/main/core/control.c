@@ -5,8 +5,8 @@
  * 主机通过 ENTER 进入配置后，本端处于 host 状态；已配对的对端可通过
  * 无线 REQUEST/RESPONSE 在本端处于 guest 状态时进行限时远程配置。APPLY
  * 支持单端 52 字节配置和双端 104 字节配置（本端在前、对端在后）：双端
- * 模式先检查两端兼容性。普通更新由对端先保存，修改加密则通过 change.c
- * 确认后再启用。READ 在已绑定且链路连通时合并两端快照。本文件只
+ * 模式先检查两端兼容性。所有双端修改都由 change.c 在两端预写、确认后启用。
+ * READ 在已绑定且链路连通时合并两端快照。本文件只
  * 更新核心状态和待发应答缓冲，实际写出由 wire_tick() 完成。
  */
 #include "internal.h"
@@ -198,6 +198,8 @@ void leave_config(void)
 {
     g.host = false;
     g.port = 0;
+    if (g.req_n && g.req[0] == APPLY)
+        change_cancel();
     g.req_n = 0;
     g.test.kind = 0;
     g.active_led = false;
@@ -238,12 +240,21 @@ static void hash(const Settings *s, const uint8_t *pw, unsigned n, uint8_t *dige
     memset(in, 0, sizeof in);
 }
 
+void end_guest(void)
+{
+    g.guest = false;
+    g.reply_n = 0;
+    g.active_test = false;
+    g.delayed = true;
+    g.deadline = g.now + 110;
+}
+
 /** @brief 驱动确认档位、目标、状态位和保存的预设各占一个字节。 */
 static void radio_status(uint8_t *out)
 {
     unsigned active = g.radio_on ? g.active_rate : 0;
     unsigned target = (g.pair.trial || g.pair.provisional) ? 3 : g.rate;
-    bool retained = g.change.phase == STANDBY || g.change.phase == ACCEPTED;
+    bool retained = g.change.phase == STANDBY || g.change.phase == ACCEPTED || g.change.receipt_due;
     out[0] = active;
     out[1] = g.radio_on ? target : 0;
     out[2] = g.radio_on | (g.radio_fault << 1) | (g.fault << 2) |
@@ -278,8 +289,8 @@ static void begin_rpc(unsigned k, unsigned id, const uint8_t *data, unsigned n)
  *
  * 仅在本端为 guest、不是本端主机且没有临时配对绑定时处理；否则忽略。
  * 记录请求序号 reply_id，先构造 2 字节应答头（操作码、结果码 0）。
- * READ 追加 140 字节快照，RADIO_STATUS 追加 4 字节状态。普通 APPLY 长度
- * 为 53，加密变更另带 4 字节事务号。解码或保存失败返回 8。
+ * READ 追加 140 字节快照，RADIO_STATUS 追加 4 字节状态。APPLY 固定带有
+ * 52 字节配置和 4 字节非零事务号。解码或保存失败返回 8。
  * 应答由 radio_tick() 以 RESPONSE 帧优先发出。
  */
 void remote_req(uint32_t id, const uint8_t *p, unsigned n)
@@ -306,15 +317,10 @@ void remote_req(uint32_t id, const uint8_t *p, unsigned n)
         uint32_t tx = rd32(p + 1 + CFG);
         if (!tx || !decode(&next.cfg, p + 1))
             g.reply[1] = 8;
-        else if (tx == g.change.id && g.change.kind == CHANGE_ENC && !g.change.leader) {
+        else if (tx == g.change.id && g.change.kind == CHANGE_CONFIG && !g.change.leader) {
             if (g.change.phase != PREPARED || memcmp(&next.cfg, &g.change.next.cfg, sizeof next.cfg))
                 g.reply[1] = 8;
-        } else if (!g.remote_v6 || cfg_now.enc == next.cfg.enc ||
-                   !change_stage(&g.nv, &next, CHANGE_ENC, false, tx))
-            g.reply[1] = 8;
-    } else if (p[0] == APPLY && n == 1 + CFG) {
-        C3Config c;
-        if (change_pending() || !decode(&c, p + 1) || c.enc != cfg_now.enc || !save_config(&c))
+        } else if (!g.remote_v6 || !change_stage(&g.nv, &next, CHANGE_CONFIG, false, tx))
             g.reply[1] = 8;
     } else
         g.reply_n = 0;
@@ -326,8 +332,8 @@ void remote_req(uint32_t id, const uint8_t *p, unsigned n)
  * 只接受本端处于主机、存在待处理请求、响应序号等于当前 RPC 序号、长度
  * 至少 2 且操作码与请求一致、应答负载长度匹配的帧。
  * - READ：把本端快照与对端快照拼接成 280 字节，返回 READ 成功应答；
- * - APPLY：对端失败返回 8，普通配置再保存本端。加密变更只有在对端
- *   的 RPC 和变更确认均到达后才能提交，最终结果由 change_response 返回。
+ * - APPLY：对端失败返回 8，只有在对端的 RPC 和变更确认均到达后
+ *   才能提交，最终结果由 change_response 返回。
  * 成功处理 READ 或 APPLY 后清除待处理请求；不匹配或格式错误的应答被
  * 忽略，由超时逻辑兜底。
  */
@@ -365,9 +371,6 @@ void remote_reply(uint32_t id, const uint8_t *p, unsigned n)
         } else
             g.change_reply = true;
         return;
-    } else if (p[0] == APPLY && n == 2) {
-        unsigned code = p[1] ? 8 : save_config(&g.pending) ? 0 : 7;
-        respond(g.port, APPLY, g.req_id, code, NULL, 0);
     } else
         return;
     g.req_n = 0;
@@ -415,7 +418,7 @@ static void report(uint8_t *p)
  * 单端应用，绑定状态下修改加密开关返回不一致码 9，保存失败码 5；104
  * 字节为两端应用，要求第二段配置合法、两端模式与加密开关相同且 M03/M04
  * 的 usb_end 相反（否则码 9），链路未连通返回码 4，否则暂存本端配置并
- * 异步向对端发起 APPLY RPC（对端失败码 8，超时码 4，本地 pending 保存
+ * 异步向对端发起 APPLY RPC（对端失败码 8，超时码 4，本地预写
  * 失败码 7）。LEAVE 退出会话；PAIR 发起配对；
  * UNPAIR 解除绑定，若仍处于绑定状态返回存储失败码 5；PASSWORD 设置/清除
  * 口令（长度≤32，重生成盐值并持久化，失败码 5）；CLEAR 清统计（保存失败
@@ -527,27 +530,24 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
                     code = 4;
                     break;
                 }
-                g.pending = c;
-                g.last_host = g.now;
-                if (c.enc != cfg_now.enc) {
-                    if (!g.remote_v6 || !g.synced) {
-                        code = 9;
-                        break;
-                    }
-                    Settings next = g.nv;
-                    next.cfg = c;
-                    uint32_t tx = g.h->random() | 1;
-                    if (!change_stage(&g.nv, &next, CHANGE_ENC, true, tx)) {
-                        code = 7;
-                        break;
-                    }
-                    uint8_t body[CFG + 4];
-                    memcpy(body, data + CFG, CFG);
-                    wr32(body + CFG, tx);
-                    begin_rpc(k, id, body, sizeof body);
-                    return;
+                if (!g.remote_v6 || !g.synced) {
+                    code = 9;
+                    break;
                 }
-                begin_rpc(k, id, data + CFG, CFG);
+                // A route change may disable the radio. Neither side may install it
+                // until both have durable candidates and the coordinator has decided.
+                g.last_host = g.now;
+                Settings next = g.nv;
+                next.cfg = c;
+                uint32_t tx = g.h->random() | 1;
+                if (!change_stage(&g.nv, &next, CHANGE_CONFIG, true, tx)) {
+                    code = 7;
+                    break;
+                }
+                uint8_t body[CFG + 4];
+                memcpy(body, data + CFG, CFG);
+                wr32(body + CFG, tx);
+                begin_rpc(k, id, body, sizeof body);
                 return;
             }
             break;
@@ -656,12 +656,9 @@ void control_tick(void)
         leave_config();
     }
     if (g.guest && due(g.guest_end)) {
-        g.guest = false;
-        g.reply_n = 0;
+        end_guest();
         event(EXPIRED);
         purge(true);
-        g.delayed = true;
-        g.deadline = g.now + 110;
     }
     if (g.req_n && age(g.req_start) >= 950) {
         if (g.req[0] == READ) {

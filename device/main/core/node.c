@@ -241,6 +241,7 @@ void purge(bool rotate)
     g.traffic = g.speed = 0;
     g.last_data = g.now - 500;
     if (rotate) {
+        g.epoch_probe = g.epoch_echo = 0;
         if (!++g.epoch)
             ++g.epoch;
         g.synced = false;

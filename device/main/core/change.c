@@ -32,6 +32,33 @@ bool change_reset(void)
     return true;
 }
 
+// An ordinary transaction can move both participants to a radio-off
+// route. Keep a recovery path until the participant has seen COMMITTED.
+// A lost receipt must not strand a DECIDED coordinator after M05/M06 sleeps.
+static bool local_target(const ChangeRecord *r)
+{
+    return r->kind == CHANGE_CONFIG && (r->next.cfg.mode == 5 || r->next.cfg.mode == 6);
+}
+
+static bool confirming(const ChangeRecord *r)
+{
+    return local_target(r) && (r->phase == ACCEPTED || (r->phase == COMMITTED && r->receipt_due));
+}
+
+static void arm_receipt(void)
+{
+    g.receipt_retry = confirming(&g.change);
+    g.receipt_at = g.now + 30000;
+}
+
+static void finish_receipt(void)
+{
+    ChangeRecord done = g.change;
+    done.receipt_due = 0;
+    if (write_record(&done))
+        g.change_send = g.receipt_retry = false;
+}
+
 static void repeat(void)
 {
     g.change_send = true;
@@ -53,7 +80,7 @@ bool change_stage(const Settings *before, const Settings *next, unsigned kind, b
     g.change_send = g.change_ready = g.change_reply = false;
     g.change_start = g.now;
     // Check the canonical write *before* advertising readiness. The old active
-    // encryption stays installed for the RPC until the configuration session ends.
+    // configuration stays active for the RPC until the configuration session ends.
     if (!persist(&r.next)) {
         if (!change_reset()) {
             g.rollback_phase = ABORTED;
@@ -61,7 +88,7 @@ bool change_stage(const Settings *before, const Settings *next, unsigned kind, b
         }
         return false;
     }
-    if (kind == CHANGE_ENC)
+    if (kind == CHANGE_CONFIG)
         g.nv = r.before;
     if (!leader)
         repeat();
@@ -80,7 +107,7 @@ void change_restore(void)
 {
     ChangeRecord r;
     if (!g.h->load(2, &r, sizeof r) || r.crc != checksum(&r, offsetof(ChangeRecord, crc)) ||
-        !r.id || (r.kind != CHANGE_PAIR && r.kind != CHANGE_ENC))
+        !r.id || (r.kind != CHANGE_PAIR && r.kind != CHANGE_CONFIG))
         return;
     // A missing or invalid config falls back to defaults, not a saved identity.
     if (g.nv.crc != checksum(&g.nv, offsetof(Settings, crc)))
@@ -100,13 +127,15 @@ void change_restore(void)
     }
     g.change = r;
     g.change_start = g.now;
-    if (r.phase == PREPARED && r.kind == CHANGE_ENC)
+    arm_receipt();
+    if (r.phase == PREPARED && r.kind == CHANGE_CONFIG)
         g.nv = r.before;
     if (r.phase == PREPARED && r.leader) {
         g.rollback_phase = ABORTED;
         g.rollback_at = g.now;
     }
-    if (r.phase == DECIDED || (!r.leader && (r.phase == PREPARED || r.phase == ACCEPTED)))
+    if (r.phase == DECIDED || confirming(&r) ||
+        (!r.leader && (r.phase == PREPARED || r.phase == ACCEPTED)))
         repeat();
 }
 
@@ -114,13 +143,14 @@ static bool set_phase(unsigned phase)
 {
     ChangeRecord r = g.change;
     r.phase = phase;
+    r.receipt_due = phase == COMMITTED && r.leader && local_target(&r);
     if (phase == ACCEPTED || phase == COMMITTED)
         memset(&r.before, 0, sizeof r.before);
     return write_record(&r);
 }
 
 // Preserve edits made while the participant was serving its old binding.
-// An encryption transaction can also contain new settings: apply its changes
+// A dual configuration transaction can also contain new settings: apply its changes
 // only where the user has not since edited that field. Route and temperature
 // limits are groups so a merge cannot produce an invalid combination.
 static bool prepare_late_decision(void)
@@ -169,6 +199,7 @@ static void activate(void)
 {
     g.nv = g.change.next;
     g.change_start = g.now;
+    arm_receipt();
     if (g.change.kind == CHANGE_PAIR)
         pair_finish(true);
     else {
@@ -248,6 +279,8 @@ void change_receive(const uint8_t *mac, const uint8_t *data, unsigned n)
         return;
     unsigned phase = data[7];
     if (r->leader) {
+        if (phase == COMMITTED && r->phase == COMMITTED && r->receipt_due)
+            finish_receipt();
         if (phase == PREPARED && r->phase == PREPARED)
             g.change_ready = true;
         if (phase == ACCEPTED) {
@@ -256,8 +289,12 @@ void change_receive(const uint8_t *mac, const uint8_t *data, unsigned n)
             if (r->phase == COMMITTED)
                 repeat();
         }
-    } else if (phase == COMMITTED && r->phase == ACCEPTED) {
-        if (set_phase(COMMITTED))
+    } else if (phase == COMMITTED && (r->phase == ACCEPTED || r->phase == COMMITTED)) {
+        if (r->phase == ACCEPTED && !set_phase(COMMITTED))
+            return;
+        if (local_target(r))
+            repeat();
+        else
             g.change_send = false;
     } else if (phase == ABORTED) {
         if (r->phase == PREPARED)
@@ -309,6 +346,21 @@ bool change_tick(void)
             rollback(!r->leader);
         }
     }
+    // Silence cannot distinguish a sleeping peer from a lost final echo.
+    // Never keep waking a local route forever. The actual decision (DECIDED)
+    // remains retryable. An ACCEPTED participant can resume on a manual wake.
+    if (confirming(r) && g.receipt_retry && age(g.change_start) >= 90000) {
+        g.receipt_retry = g.change_send = false;
+        if (r->leader)
+            finish_receipt();
+    }
+    if (!g.change_send && confirming(r) && g.receipt_retry && due(g.receipt_at)) {
+        // After a long outage, the wider coordinator window overlaps the
+        // shorter participant cycle regardless of clock alignment.
+        g.receipt_at = g.now + (r->leader ? 5000 : 1000);
+        g.change_at = g.now;
+        g.change_send = true;
+    }
     if (!g.change_send || g.busy || !g.radio_on || !due(g.change_at))
         return false;
     uint8_t msg[28];
@@ -321,8 +373,15 @@ bool change_tick(void)
     if (!air(CHANGE, 0, msg, sizeof msg))
         return false;
     // Continue acknowledging through a brief outage before sleeping in M05/M06.
-    unsigned tail = r->phase == ACCEPTED ? 30000 : 600;
-    if (!change_pending() && age(g.change_start) >= tail)
-        g.change_send = false;
+    if (confirming(r)) {
+        if (!g.receipt_retry || due(g.receipt_at)) {
+            g.change_send = false;
+            g.receipt_at = g.now + (r->leader ? 30000 : 3000);
+        }
+    } else {
+        unsigned tail = r->phase == ACCEPTED ? 30000 : 600;
+        if (!change_pending() && age(g.change_start) >= tail)
+            g.change_send = false;
+    }
     return true;
 }
