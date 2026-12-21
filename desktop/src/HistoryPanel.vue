@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { Database, Download, RefreshCw } from 'lucide-vue-next'
 import { bindingKey, history, type Session } from './engine'
-import { historyBlock, type HistoryKind, type HistoryRow, type HistoryEvent, type Trend } from './engine/history'
+import { historyBlock, historyViews, type HistorySnapshot, type HistoryKind, type HistoryRow, type HistoryEvent, type Trend } from './engine/history'
 import { duration, pad, run, save, stamp } from './work'
 import HistoryChart from './HistoryChart.vue'
 
@@ -14,10 +14,12 @@ const kind = ref<HistoryKind>(4)
 const target = ref(0)
 const device = computed(() => target.value ? s.remote : s.status)
 const blocked = computed(() => historyBlock(s, target.value))
-const rows = shallowRef<HistoryRow[]>([])
-const flags = ref(0)
-const next = ref(0)
-const updated = ref(0)
+const current = shallowRef<HistorySnapshot>()
+const rows = computed(() => current.value?.rows ?? [])
+const flags = computed(() => current.value?.flags ?? 0)
+const next = computed(() => current.value?.next ?? 0)
+const updated = computed(() => current.value?.updated ?? 0)
+const viewKey = () => target.value+'-'+kind.value
 const busy = ref(false)
 const error = ref('')
 const pageSize = 32
@@ -54,7 +56,9 @@ const signal = (n: number | null) => n===null ? '—' : n+' dBm'
 // tab or configuration session changes, even if an old response arrives late.
 let revision = 0
 async function load(more = false) {
-  if (blocked.value || busy.value || (more && !next.value)) return
+  const source = device.value
+  const identity = bindingKey(s)
+  if (!source || !identity || blocked.value || busy.value || (more && !next.value)) return
   busy.value = true
   error.value = ''
   const id = ++revision
@@ -69,11 +73,11 @@ async function load(more = false) {
       batch.push(...reply.rows)
       cursor = reply.next
     } while (cursor && batch.length < pageSize && batch.length % 8 === 0)
-    rows.value = more ? rows.value.concat(batch) : batch
-    next.value = cursor
-    flags.value = status
-    page.value = more ? Math.max(0, Math.ceil(rows.value.length/pageSize)-1) : 0
-    updated.value = Date.now()
+    const snapshot = { mac: source.mac, fw: source.fw, updated: Date.now(),
+      next: cursor, flags: status, rows: more ? rows.value.concat(batch) : batch }
+    current.value = snapshot
+    historyViews(s, identity).set(viewKey(), snapshot)
+    page.value = more ? Math.max(0, Math.ceil(snapshot.rows.length/pageSize)-1) : 0
   } catch (e) {
     if (id === revision) error.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -83,18 +87,21 @@ async function load(more = false) {
 watch([kind, target, () => device.value?.mac, () => bindingKey(s), blocked], () => {
   ++revision
   busy.value = false
-  rows.value = []
-  page.value = updated.value = next.value = flags.value = 0
+  const cached = historyViews(s, bindingKey(s)).get(viewKey())
+  if (cached !== current.value) page.value = 0
+  current.value = cached
   error.value = ''
-  if (!blocked.value) void load()
+  if (!blocked.value && !cached) void load()
 }, { immediate: true })
 onBeforeUnmount(() => { ++revision })
 
 function exportHistory() {
-  const data = { version:1, kind:kind.value, target:target.value, mac:device.value?.mac,
-    fw:device.value?.fw, simulated:s.sim, readAt:new Date(updated.value).toISOString(),
-    flags:flags.value, next:next.value, rows:rows.value }
-  void run(() => save(s.path+'-'+data.mac?.replaceAll(':','')+'-history-'+data.kind+'.json', JSON.stringify(data,null,2)))
+  const snapshot = current.value
+  if (!snapshot) return
+  const data = { version:1, kind:kind.value, target:target.value, mac:snapshot.mac,
+    fw:snapshot.fw, simulated:s.sim, readAt:new Date(snapshot.updated).toISOString(),
+    offline:!!blocked.value, flags:snapshot.flags, next:snapshot.next, rows:snapshot.rows }
+  void run(() => save(s.path+'-'+data.mac.replaceAll(':','')+'-history-'+data.kind+'.json', JSON.stringify(data,null,2)))
 }
 </script>
 <template>
@@ -105,7 +112,7 @@ function exportHistory() {
         <option :value="0">本端</option>
         <option :value="1">对端</option>
       </select>
-      <small class="mono">{{device?.mac}}</small>
+      <small class="mono">{{current?.mac || device?.mac}}</small>
       <small v-if="s.sim">历史示例</small>
       <div class="spacer"/>
       <button :disabled="!!blocked || busy" @click="load()"><RefreshCw :class="{spin:busy}"/>读取最新</button>
@@ -114,7 +121,8 @@ function exportHistory() {
     <div class="tabs">
       <button v-for="[id,title] in tabs" :key="id" :class="{active:kind===id}" @click="kind=id">{{ title }}</button>
     </div>
-    <p v-if="blocked">{{blocked}}</p>
+    <p v-if="blocked && updated" class="notice">离线快照 · {{blocked}}。已读内容可导出，恢复连接后可继续翻页或读取最新。</p>
+    <p v-else-if="blocked">{{blocked}}</p>
     <div v-if="error" role="alert" class="notice">{{error}}{{updated?'，仍显示上次读取结果':''}}</div>
     <template v-if="updated">
       <div v-if="!(flags&1)" class="notice">历史分区不可用，生命周期仅统计本次启动。请检查分区表和固件。</div>
@@ -187,7 +195,7 @@ function exportHistory() {
         <div class="spacer"/>
         <button v-if="page" :disabled="busy" @click="page--">较新一页</button>
         <button v-if="(page+1)*pageSize<rows.length" :disabled="busy" @click="page++">较早一页</button>
-        <button v-else-if="next" :disabled="busy" @click="load(true)">加载更早记录</button>
+        <button v-else-if="next" :disabled="!!blocked || busy" @click="load(true)">加载更早记录</button>
       </div>
     </template>
     <small v-else-if="busy">正在读取设备记录…</small>

@@ -26,6 +26,7 @@ const fixture = await build({
     mockWindows('main')
     window.opens=[]
     window.writes=0
+    window.saved=[]
     window.kinds=[]
     window.ports=[{path:'COM41',serial:'USB-A',vid:0x303a,pid:0x1001},
                   {path:'COM42',serial:'UART-B',vid:0x1234,pid:2}]
@@ -35,6 +36,10 @@ const fixture = await build({
       if(cmd==='serial_list')return window.ports.slice()
       if(cmd==='serial_open'){window.opens.push(args);return}
       if(cmd==='serial_close')return
+      if(cmd==='save_file'){
+        window.saved.push(JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(args.data), c=>c.charCodeAt(0)))))
+        return args.name
+      }
       if(cmd==='bridge_status')return ''
       if(cmd!=='serial_write')throw Error('Unhandled '+cmd)
       window.writes++
@@ -54,6 +59,11 @@ const fixture = await build({
         args.data=[...encode(kind,id,body)]
       }
       const out=await window.c3pipe(args.path,args.data,fail)
+      if(kind===2 && window.peerOffline){
+        const body=Uint8Array.from(out[0].slice(14,14+141))
+        body[1+52+12]&=~1
+        out[0]=[...encode(0x82,id,body)]
+      }
       if(kind===2 && window.legacy){
         window.legacy=false
         const body=Uint8Array.from(out[0].slice(14,-4))
@@ -184,6 +194,11 @@ try {
   await call('route',a,'can')
   console.log('PASS live dashboard radio fault, fallback and retained decisions from IPC')
   const history = hasHistory(initial.status.fw)
+  const samePair=await page.evaluate(()=>window.writes)
+  await assert.rejects(call('setParams',a,{enc:false}),/加密/)
+  await assert.rejects(call('setParams',a,{mode:5},{mode:6}),/路径/)
+  assert.equal(await page.evaluate(()=>window.writes),samePair)
+  console.log('PASS invalid single-end encryption and M05/M06 pair rejected before serial write')
   if (history) {
     const local = await call('history',a,4)
     const remote = await call('history',a,4,1)
@@ -199,6 +214,28 @@ try {
       assert.ok(page.rows.length<=8)
     }
     console.log('PASS local and remote history pages read through the C pair')
+    await call('route',a,'log')
+    await page.getByLabel('历史记录来源').selectOption({label:'对端'})
+    await button('导出已读 JSON').click()
+    await page.waitForFunction(()=>window.saved.length===1)
+    const online=await page.evaluate(()=>window.saved[0])
+    assert.equal(online.mac,initial.remote.mac)
+    assert.equal(online.offline,false)
+    await page.evaluate(()=>{window.peerOffline=true})
+    assert.equal((await call('query',a)).remote,null)
+    await page.getByText(/离线快照/).waitFor()
+    assert.ok(await button('读取最新').isDisabled())
+    await button('导出已读 JSON').click()
+    await page.waitForFunction(()=>window.saved.length===2)
+    assert.deepEqual(await page.evaluate(()=>window.saved[1]),{...online,offline:true})
+    await page.evaluate(()=>{window.peerOffline=false})
+    await call('query',a)
+    await page.getByText(/离线快照/).waitFor({state:'hidden'})
+    await button('导出已读 JSON').click()
+    await page.waitForFunction(()=>window.saved.length===3)
+    assert.deepEqual(await page.evaluate(()=>window.saved[2]),online)
+    await call('route',a,'can')
+    console.log('PASS peer READ fallback and reconnect preserve JSON identity, exact history and read time')
     await page.evaluate(()=>{window.staleBinding=true})
     await assert.rejects(call('history',a,4,1),/绑定设备已改变/)
     assert.equal((await call('state',a)).requiresConfig,true)

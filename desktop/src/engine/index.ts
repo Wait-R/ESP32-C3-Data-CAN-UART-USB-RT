@@ -21,6 +21,7 @@ import {
   uart7,
   Uart7Decoder,
 } from './codec'
+import { validateChange } from './types'
 import type { Port, Session, SerialOptions, Config, CanFrame, Test, Status } from './types'
 import { simulate, releaseSim, simDestination } from './sim'
 import { CanTracker, hasReceipts, newCanState } from './can'
@@ -399,13 +400,7 @@ export function apply(s: Session, local: Config, peer?: Config) {
     if (s.requiresConfig || !s.config || (peer && !s.peer) || revision() !== base)
       throw Error('设备配置已更改或尚未确认，请重新读取后再保存')
     if (peer && (s.status?.pairing || s.remote?.pairing)) throw Error('正在配对，请等待配对结束后重新读取')
-    if (
-      peer &&
-      ((local.mode !== peer.mode && Math.min(local.mode, peer.mode) <= 4) ||
-        ([3, 4].includes(local.mode) && local.usbEnd === peer.usbEnd) ||
-        local.enc !== peer.enc)
-    )
-      throw Error('请检查两端路径、USB 方向和加密开关是否匹配')
+    validateChange(s.config, !!s.status?.peer, local, peer)
     const changed = (c: Config, prev: Config | null) =>
       !prev || c.radio !== prev.radio || c.mode !== prev.mode || c.enc !== prev.enc
     const needsApply = changed(local, s.config) || !!(peer && changed(peer, s.peer))

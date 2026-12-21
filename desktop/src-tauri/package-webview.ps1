@@ -2,7 +2,8 @@
 param(
     [switch]$LocalTools,
     [switch]$Offline,
-    [switch]$NoZip
+    [switch]$NoZip,
+    [string]$Destination
 )
 
 # Build an isolated fixed-runtime variant. Never replace the standard EXE or its configuration.
@@ -12,7 +13,7 @@ $desktop = Split-Path -Parent $PSScriptRoot
 $root = Split-Path -Parent $desktop
 $work = Join-Path $root '.build/webview'
 $cache = Join-Path $root '.build/native'
-$dest = Join-Path $root 'dist/desktop'
+$dest = if ($Destination) { [IO.Path]::GetFullPath($Destination) } else { Join-Path $root 'dist/desktop' }
 $runtimeVersion = '159.0.4402.55'
 $runtimeName = "Microsoft.WebView2.FixedVersionRuntime.$runtimeVersion.x64"
 $expected = '959CD7B6A485455E48C4434C8A91D41D35D2F46412AB4C9A75DEF82320BE3FE4'

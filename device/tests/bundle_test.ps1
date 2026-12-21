@@ -46,6 +46,8 @@ Test-C3Release '1.2.3' 0 'c3link' 'Invalid ESP32-C3'
 Test-C3Release '2.1.0' 5 'c3link' 'Invalid diagnostic partition layout'
 [IO.File]::WriteAllBytes("$case/dist/firmware/partition-table.bin",[byte[]]::new(3072))
 Test-C3Release '2.1.0' 5 'c3link' 'Invalid diagnostic partition layout at nvs'
+'set(PROJECT_VER "2.2.0")' | Set-Content "$case/device/CMakeLists.txt" -Encoding ascii
+Test-C3Release '2.2.0' 5 'c3link' 'Invalid diagnostic partition layout at nvs'
 'set(PROJECT_VER "1.2.3")' | Set-Content "$case/device/CMakeLists.txt" -Encoding ascii
 Test-C3Release '1.2.3' 5 'c3link' ''
 Write-Output 'PASS release rejects stale firmware with valid checksums, wrong project/chip or diagnostic table, accepts independent versions'

@@ -2,11 +2,36 @@ import {StressRun} from '../src/engine/stress.ts'
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {CanTracker, newCanState, hasReceipts} from '../src/engine/can.ts'
-import {decodeHistory, hasHistory, historyRequest, historyBlock} from '../src/engine/history.ts'
+import {defaultConfig, validateChange} from '../src/engine/types.ts'
+import {decodeHistory, historyViews, hasHistory, historyRequest, historyBlock} from '../src/engine/history.ts'
 import {crc, Decoder, concat, encode, gate, managementBody, supportsManagement, hasRadioStatus, op, packCan, radioStatus, snapshot, uart7, Uart7Decoder} from '../src/engine/codec.ts'
 import {fileLimits, filePlan} from '../src/engine/file.ts'
 import {Capture, Samples, Integrity, checksum, compose, encoder, hex, unhex, parseFrame, saveTrace, loadTrace, checkParser} from '../src/data.ts'
 
+test('configuration validation follows firmware for bound encryption, pairing direction and local routes',()=>{
+  const cfg=defaultConfig()
+  const a={...cfg,mode:5}, b={...cfg,mode:6}
+  assert.throws(()=>validateChange(cfg,true,{...cfg,enc:false}),/加密/)
+  assert.doesNotThrow(()=>validateChange(cfg,false,{...cfg,enc:false}))
+  assert.throws(()=>validateChange(cfg,true,a,b),/路径/)
+  assert.throws(()=>validateChange(cfg,true,a,{...a,enc:false}),/加密/)
+  for(const mode of [3,4]){
+    const local={...cfg,mode}
+    assert.throws(()=>validateChange(cfg,true,local,local),/方向/)
+    assert.doesNotThrow(()=>validateChange(cfg,true,local,{...local,usbEnd:false}))
+  }
+  assert.doesNotThrow(()=>validateChange(cfg,true,a,a))
+})
+test('history snapshots survive loss in one session and never cross binding or port sessions',()=>{
+  const a={path:'COM41'},b={path:'COM41'}
+  const views=historyViews(a,'A/B/1')
+  views.set('1-4',{mac:'B',rows:[1,2,3]})
+  assert.equal(historyViews(a,'').get('1-4').mac,'B')
+  assert.deepEqual(historyViews(a,'A/B/1').get('1-4').rows,[1,2,3])
+  assert.equal(historyViews(b,'A/B/1').size,0)
+  assert.equal(historyViews(a,'A/B/2').size,0)
+  assert.equal(historyViews(a,'A/B/1').size,0)
+})
 test('2.2 management envelope addresses a confirmed peer, little endian generation and raw MAC',()=>{
   const b=new Uint8Array(140)
   b.set([0x34,0xAB],38)

@@ -90,6 +90,18 @@ export type Session = {
   events: { time: number; text: string }[]
   test: Test | null
 }
+// Keep UI, page/HTTP scripts and the standalone simulator aligned with the
+// one- and two-configuration branches in the firmware's APPLY handler.
+export function validateChange(current: Config, bound: boolean, local: Config, peer?: Config) {
+  if (!peer) {
+    if (bound && local.enc !== current.enc) throw Error('已绑定设备需同时修改两端加密设置')
+    return
+  }
+  if (local.mode !== peer.mode || local.enc !== peer.enc ||
+      ([3, 4].includes(local.mode) && local.usbEnd === peer.usbEnd))
+    throw Error('请检查两端路径、USB 方向和加密开关是否匹配')
+}
+
 export const defaultConfig = (): Config => ({
   name: 'C3Link',
   mode: 1,

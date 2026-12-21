@@ -1,4 +1,4 @@
-import { defaultConfig, type Session, type Status, type Config } from './types'
+import { defaultConfig, validateChange, type Session, type Status, type Config } from './types'
 import { crc, op, unpack } from './codec'
 
 const start = Date.now()
@@ -94,12 +94,17 @@ export function simulate(s: Session, k: number, b: Uint8Array, password?: string
     case op.read:
       read()
       break
-    case op.apply:
-      if (b.length > 52 && !online()) throw Error('对端未连接')
-      a.config = unpack(b)
-      if (b.length > 52) p.config = unpack(b.slice(52))
+    case op.apply: {
+      if (b.length !== 52 && b.length !== 104) throw Error('配置长度异常')
+      const local = unpack(b)
+      const remote = b.length === 104 ? unpack(b.slice(52)) : undefined
+      validateChange(a.config, paired, local, remote)
+      if (remote && !online()) throw Error('对端未连接')
+      a.config = local
+      if (remote) p.config = remote
       record('配置已更改')
       break
+    }
     case op.pair:
       for (const d of pair) d.status.binding = (d.status.binding + 1) & 65535
       paired = true

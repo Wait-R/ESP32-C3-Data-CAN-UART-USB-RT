@@ -32,7 +32,7 @@ onUnmounted(() => window.clearInterval(timer))
       <small v-else>{{s.sim ? '模拟数据' : view.ready ? '等待发送' : '无控制器回执'}}</small>
     </div>
     <div v-if="!view.ready && !s.sim" class="notice">
-      {{hasReceipts(s) ? '请重新进入并退出配置以启用回执。' : '仅能确认端口写入。回执与统计需要固件 2.0.5 或更高版本，M04 需两端升级。'}}
+      {{hasReceipts(s) ? '请重新进入并退出配置以启用回执。' : '仅能确认端口写入。请使用配套的 2.2.0 固件，M04 需两端升级。'}}
     </div>
     <div v-if="view.counters[9] && !view.stale" class="row wrap small">
       <span>总线关闭 {{view.counters[9]}} 次 · 恢复 {{view.counters[13]}} 次</span>

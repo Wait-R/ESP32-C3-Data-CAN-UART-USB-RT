@@ -1,4 +1,4 @@
-"""Windows 换机入口。setup / selftest 不访问串口，list 只枚举 USB。"""
+"""Windows 本机台架入口。setup / selftest 不访问串口，list 只枚举 USB。"""
 from datetime import datetime
 from pathlib import Path
 import subprocess

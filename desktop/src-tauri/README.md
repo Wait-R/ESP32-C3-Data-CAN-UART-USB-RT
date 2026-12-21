@@ -1,4 +1,8 @@
-# C3Link 2.1.0 桌面端
+# C3Link 2.2.0 桌面端
+
+使用[统一开发入口](../../docs/本机开发.md)构建。2.2.0 需要两块配套固件，见[本版说明](../RELEASE-2.2.0.md)。
+
+### 2.1.0 版本记录
 
 本版增加历史诊断、双端趋势与 CAN 专项记录，支持导出和脚本读取。见 [2.1.0 操作与升级说明](../RELEASE-2.1.0.md)。
 
@@ -18,7 +22,7 @@
 
 ### 自带 WebView2 的版本
 
-- 将 `C3Link_2.0.4_x64-WebView2.zip` 完整解压到本机可写目录，打开 `C3Link_2.0.4_x64-Portable-WebView2` 中的 `C3Link.exe`。保留 `WebView2` 目录及随包提供的 `WebView2Loader.dll`。应用优先使用系统已安装的 WebView2，未检测到时使用包内固定版本。便携版的配置和临时文件保存在程序旁的 `UserData` 目录，转发时请使用原始 ZIP 的全新解压目录。
+- 将 `C3Link_2.2.0_x64-WebView2.zip` 完整解压到本机可写目录，打开 `C3Link_2.2.0_x64-Portable-WebView2` 中的 `C3Link.exe`。保留 `WebView2` 目录及随包提供的 `WebView2Loader.dll`。应用优先使用系统已安装的 WebView2，未检测到时使用包内固定版本。便携版的配置和临时文件保存在程序旁的 `UserData` 目录，转发时请使用原始 ZIP 的全新解压目录。
 - 摘要见同名 `.sha256` 文件。需要自带运行时的安装包时，可按下方“自带 WebView2 的打包方式”生成。尚未在未安装 WebView2 的干净 Windows 10 机器上验收。
 - 便携压缩包请勿放在网络共享盘运行。Windows 10 的解压目录可能需要额外的应用容器读取权限。详见 [微软 WebView2 分发说明](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution)。
 

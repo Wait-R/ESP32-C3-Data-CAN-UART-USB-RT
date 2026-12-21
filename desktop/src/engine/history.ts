@@ -22,6 +22,21 @@ export type Trend = Stamp & {
 }
 export type HistoryRow = HistoryEvent | Trend | Lifetime
 
+// Hold at most four kinds per side for one binding in an open port session.
+// A dropped radio peer can disappear from READ without changing this identity.
+export type HistorySnapshot = {
+  mac: string, fw: string, updated: number, next: number, flags: number, rows: HistoryRow[]
+}
+const histories = new WeakMap<Session, { identity: string, views: Map<string, HistorySnapshot> }>()
+export function historyViews(s: Session, identity: string) {
+  let cache = histories.get(s)
+  if (!cache || (identity && identity !== cache.identity)) {
+    cache = { identity, views: new Map() }
+    histories.set(s, cache)
+  }
+  return cache.views
+}
+
 export function hasHistory(fw?: string) {
   const v = fw?.match(/^2\.(\d+)\.(\d+)$/)
   return !!v && +v[1] >= 1
@@ -34,7 +49,7 @@ export function historyBlock(s: Session, target: number) {
       s.status.pairing || s.remote.pairing || s.status.radio?.pending || s.remote.radio?.pending))
     return '两端稳定配对并同步后可读取对端记录'
   if (!hasHistory(s.status.fw) || (target && !hasHistory(s.remote?.fw)))
-    return '历史诊断需要固件 2.1.0 或更高版本，读取对端需两台均升级'
+    return '历史诊断请使用配套的 2.2.0 固件，读取对端需两台均升级'
   return ''
 }
 

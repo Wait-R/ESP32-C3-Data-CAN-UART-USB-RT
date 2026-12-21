@@ -150,7 +150,7 @@ const confirmText=(name:string)=>arm.value===name?'再次点击确认'+name:name
         <label v-if="[3,4].includes(local.mode)" class="flex">USB 位置<select v-model="local.usbEnd"><option :value="true">本端</option><option :value="false">对端</option></select></label>
         <div class="path"><b>{{ports[0]}}</b><ArrowLeftRight/>{{wireless?'ESP-NOW':'本机'}}<ArrowLeftRight/><b>{{ports[1]}}</b></div>
       </div>
-      <div class="notice" v-if="[5,6].includes(local.mode)">本地模式仅保存本机设置。固件 2.0.2 起，本地模式会关闭无线。两台设备都处于本地模式时，切回无线需分别直连两台设备配置。</div>
+      <div class="notice" v-if="[5,6].includes(local.mode)">本地模式仅保存本机设置，并会关闭无线。两台设备都处于本地模式时，切回无线需分别直连两台设备配置。</div>
       <div class="notice" v-if="wireless&&!s.peer">对端不可用。仅可修改本端，配对或连接恢复后请重新核对两端设置。</div>
       <div v-if="wireless" class="grid three">
         <label>无线预设<select v-model="local.radio"><option v-for="(v,k) in radios" :key="k" :value="k">{{v}}</option></select></label>

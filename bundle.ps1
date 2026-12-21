@@ -39,9 +39,9 @@ $product = [Text.Encoding]::ASCII.GetString($app,80,32).Split([char]0)[0]
 if ($product -cne 'c3link' -or $actual -cne $fwVersion) {
     throw "Firmware mismatch: expected c3link $fwVersion, got $product $actual"
 }
-# 2.1 needs both diagnostic partitions. A valid older manifest can still describe
+# 2.1 and later need both diagnostic partitions. A valid older manifest can still describe
 # a 3 MiB application slot and silently disable all persistent history.
-if ($fwVersion.StartsWith('2.1.')) {
+if ([version]$fwVersion -ge [version]'2.1.0') {
     $table = [IO.File]::ReadAllBytes((Join-Path $dist 'firmware/partition-table.bin'))
     $layout = @(
         @('nvs',     1, 2,    0x009000, 0x006000),
