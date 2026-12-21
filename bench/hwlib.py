@@ -248,6 +248,8 @@ class C3Config:
     listen: 1 为 CAN listen-only（不发送）；packet 仅对 USB 透明数据口有意义。
     resistor: 温度分压上拉电阻 R_ohm（ohm）。resume < warn < protect 单位 °C。
     别名属性有 can_baud、can_listen、R_ohm 和 wireless_profile。
+    READ 快照的 38..39 是独立的小端绑定代次，不属于配置；APPLY 只发送
+    pack() 生成的规范配置，这两个字节必须为零。
     """
     name: str = "C3Link"
     mode: int = 1
@@ -299,6 +301,7 @@ class C3Config:
               "温度阈值必须满足 1 <= resume < warn < protect <= 120")
 
     def pack(self) -> bytes:
+        """生成规范 APPLY 配置；38..39 为保留位零，不携带 READ 代次。"""
         self.validate()
         return struct.pack(
             "<24s14B2x3I", self.name.encode("utf-8"), self.mode, self.usb_end, self.bits,
@@ -321,7 +324,7 @@ class C3Config:
                   parity=data[28], listen=data[29], packet=data[30], radio=data[31],
                   reliable=data[32], enc=data[33], led=data[34], warn=data[35],
                   protect=data[36], resume=data[37], baud=baud, can=can, resistor=resistor)
-        cfg.validate()  # 固件写入的值必须全在允许集合内；reserved 字节忽略
+        cfg.validate()  # 24..37 的字段必须有效；38..39 的 READ 代次不进入配置
         return cfg
 
     @property
@@ -469,11 +472,15 @@ class Snapshot:
     """type2 READ 应答解析：cfg(52B)+status(88B)=140B（单端）或 280B（双端）。
 
     cfg 保存原始配置字段；常用配置别名直接代理（snap.mode/baud/can_baud/...）。
+    generation 单独保存 READ 的 cfg 区偏移 38..39 的小端绑定代次（0 兼容）。
+    无损重编码核对由 Rig.read 完成：除了这两个代次字节，其余配置字节必须与
+    canonical pack() 完全一致。
     动态字段：mac/peer/flags/flag_bits/flag_names/synced/pairing/.../rssi/temp/
     max_temp/temps/fw/uptime/rx/tx/drops/retry/errors/disconnects/history/raw。
     temp/max_temp 单位 °C（raw 值 /10）；-32768 或 NTC 短路/开路原始值 → None。
     """
     cfg: C3Config
+    generation: int
     mac: str
     peer: str
     flags: int
@@ -550,7 +557,8 @@ class Snapshot:
         return self.temp, self.max_temp
 
     def to_dict(self):
-        return dict(mode=self.mode, config=dataclasses.asdict(self.cfg), flags=self.flag_names,
+        return dict(mode=self.mode, generation=self.generation,
+                    config=dataclasses.asdict(self.cfg), flags=self.flag_names,
                     fw=self.fw, rx=self.rx, tx=self.tx, errors=self.errors, drops=self.drops)
 
 
@@ -570,6 +578,7 @@ def _parse_snapshot_part(raw: bytes, *, part: str, received_at: float) -> Snapsh
     if len(raw) != 140:
         raise ValueError(f"单端快照应为 140 字节，收到 {len(raw)}")
     cfg = C3Config.from_bytes(raw[:52])
+    generation = struct.unpack_from("<H", raw, 38)[0]
     st = raw[52:]
     mac = _format_mac(st[0:6])
     peer = _format_mac(st[6:12])
@@ -587,7 +596,7 @@ def _parse_snapshot_part(raw: bytes, *, part: str, received_at: float) -> Snapsh
             continue
         secs = struct.unpack_from("<I", st, off + 1)[0]
         history.append(HistoryEvent(code=code, seconds=secs))
-    return Snapshot(cfg=cfg, mac=mac, peer=peer, flags=flags, rssi=rssi,
+    return Snapshot(cfg=cfg, generation=generation, mac=mac, peer=peer, flags=flags, rssi=rssi,
                     temp_raw=temp_raw, max_temp_raw=max_temp_raw, fw_major=fw_major,
                     fw_minor=fw_minor, fw_patch=fw_patch, uptime=uptime, rx=rx, tx=tx,
                     drops=drops, retry=retry, errors=errors, disconnects=disconnects,

@@ -173,9 +173,11 @@ class ConfigTests(unittest.TestCase):
 
 def make_snapshot_raw(cfg: H.C3Config, *, mac="02:00:00:00:00:11", peer="02:00:00:00:00:22",
                       flags=0xC1, rssi=-55, temp_raw=421, max_raw=517,
-                      uptime=12345, rx=10, tx=20, drops=1, retry=2, errors=3, disconnects=4):
+                      uptime=12345, rx=10, tx=20, drops=1, retry=2, errors=3, disconnects=4,
+                      generation=0):
     raw = bytearray(140)
     raw[:52] = cfg.pack()
+    struct.pack_into("<H", raw, 38, generation)
     st = memoryview(raw)[52:]
     st[0:6] = bytes.fromhex(mac.replace(":", ""))
     st[6:12] = bytes.fromhex(peer.replace(":", ""))
@@ -239,6 +241,20 @@ class SnapshotTests(unittest.TestCase):
             H.parse_snapshots(raw[:100])
         with self.assertRaises(H.ConfigError):
             H.parse_snapshots(b"\xff" * 140)
+
+    def test_snapshot_generation_is_little_endian_metadata(self):
+        cfg = H.local_config("M07", baud=921600, radio="long_range", name="测温节点-A1234567890")
+        for generation in (0, 1, 0x1234, 0xFFFF):
+            with self.subTest(generation=generation):
+                raw = bytearray(make_snapshot_raw(cfg, generation=generation))
+                snap = H.parse_snapshots(bytes(raw)).local
+                self.assertEqual(raw[38:40], struct.pack("<H", generation))
+                self.assertEqual(snap.generation, generation)
+                self.assertEqual(snap.cfg, cfg)
+                self.assertEqual(H.C3Config.from_bytes(raw[:52]), cfg)
+                self.assertEqual(snap.cfg.pack(), bytes(raw[:38]) + b"\x00\x00" + bytes(raw[40:52]))
+                self.assertEqual(snap.cfg.pack()[38:40], b"\x00\x00")
+                self.assertEqual(snap.to_dict()["generation"], generation)
 
 
 class CanTests(unittest.TestCase):

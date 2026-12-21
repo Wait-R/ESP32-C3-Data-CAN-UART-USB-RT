@@ -116,16 +116,23 @@ class Rig:
                 diff = {f.name: [getattr(original, f.name), getattr(s.cfg, f.name)]
                         for f in fields(original) if getattr(original, f.name) != getattr(s.cfg, f.name)}
                 self.log.info(report, side="AB"[i], mac=s.mac, peer=s.peer, firmware=s.fw,
+                              generation=s.generation,
                               temp_c=s.temp, peak_c=s.max_temp, flags=s.flag_names,
                               errors=s.errors, drops=s.drops, config_diff=diff,
                               possibly_written=bool(self.written[i]))
             for j, snap in enumerate(snaps):
                 idx = i ^ j
                 check(snap.mac == self.macs[idx], f"{'AB'[idx]} 设备身份改变")
-                check(snap.cfg.pack() == snap.raw[:52], "参数无法无损重编码")
+                # READ overlay: bytes 38..39 are binding generation, not config.
+                # Zero only that metadata; every other byte (including the name
+                # tail) must still be reproduced exactly by the canonical pack.
+                image = snap.raw[:38] + b"\x00\x00" + snap.raw[40:52]
+                check(snap.cfg.pack() == image, "参数无法无损重编码")
                 if idx < len(self.baseline):
                     original = self.baseline[idx]
                     check((snap.fw, snap.peer) == (original.fw, original.peer), "固件或绑定发生变化")
+                    check(snap.generation == original.generation,
+                          f"{'AB'[idx]} 绑定代次发生变化（基线 {original.generation}，本次 {snap.generation}）")
             if not paired or (snaps.remote and all(s.synced and s.radio_on for s in snaps)):
                 return snaps
             check(time.monotonic() < deadline, "双端未恢复同步")
@@ -171,6 +178,7 @@ class Rig:
                 snap = self.read(i).local
                 self.log.info("本次基线", side="AB"[i], port=getattr(port.serial, "port", None),
                               mac=snap.mac, peer=snap.peer, firmware=snap.fw, config=snap.cfg,
+                              generation=snap.generation,
                               temp_c=snap.temp, peak_c=snap.max_temp, flags=snap.flag_names,
                               history=snap.history, errors=snap.errors, drops=snap.drops)
                 check(snap.fw_version[:2] == (2, 2), "固件版本不支持此测试，请升级两端至 2.2.x")
@@ -233,11 +241,16 @@ class Rig:
                         observed = self.read(i, report="恢复前快照").local
                         if observed.cfg != original.cfg:
                             check(observed.cfg in self.written[i], "检测到外部配置，跳过恢复")
-                            recovery.command(H.CMD_APPLY, original.raw[:52])
-                            check(self.read(i).local.raw[:52] == original.raw[:52], "恢复回读不一致")
+                            # APPLY accepts the canonical 52-byte config only. The
+                            # original READ generation metadata must never be sent.
+                            recovery.command(H.CMD_APPLY, original.cfg.pack())
+                            recovered = self.read(i).local
+                            check((recovered.cfg, recovered.generation)
+                                  == (original.cfg, original.generation), "恢复回读不一致")
                 with session(recovery):
                     active = self.read(i, report="结束快照").local
-                    check(active.raw[:52] == original.raw[:52], "结束配置与基线不符，保留外部配置")
+                    check((active.cfg, active.generation) == (original.cfg, original.generation),
+                          "结束配置与基线不符，保留外部配置")
                     self.check_local(i, active)
                 self.log.info(f"{'AB'[i]} 已确认原配置", temp_c=active.temp, radio_on=active.radio_on)
             except Exception as exc:

@@ -40,6 +40,7 @@ class Board:
         self.cfg = H.C3Config(mode=6, name="node" + str(i), can=(250000, 100000)[i])
         self.initial = self.cfg
         self.active = self.cfg
+        self.generation = 0
         self.rx = bytearray()
         self.commands = []
         self.applies = []
@@ -65,7 +66,8 @@ class Board:
         flags = 0xE1 if self.active.mode == 3 else 0xA0
         raw = bytearray(make_snapshot_raw(self.cfg, mac=self.mac, peer=self.other.mac, flags=flags,
                                           rx=(10 + self.payload_bytes) & 0xffffffff,
-                                          tx=(20 + self.payload_bytes) & 0xffffffff))
+                                          tx=(20 + self.payload_bytes) & 0xffffffff,
+                                          generation=self.generation))
         raw[70:72] = bytes(self.firmware)
         return bytes(raw)
 
@@ -135,6 +137,9 @@ class Board:
                 result += self.other.snapshot()
         elif op == 3:
             self.applies.append(f.body)
+            assert len(f.body) in (52, 104)
+            assert all(part[38:40] == b"\x00\x00"
+                       for part in (f.body[:52], f.body[-52:]))
             self.cfg = H.C3Config.from_bytes(f.body[:52])
             if len(f.body) == 104:
                 self.other.cfg = H.C3Config.from_bytes(f.body[52:])
@@ -202,6 +207,85 @@ class RigTests(unittest.TestCase):
             self.rig.run("can")
         self.assertFalse(self.a.applies or self.b.applies)
         self.assert_restored()
+
+    def test_nonzero_generation_passes_apply_and_restore_without_metadata(self):
+        self.a.generation, self.b.generation = 0x1234, 0xFFFF
+        self.rig.run("can")
+        self.assert_restored()
+        self.assertEqual((self.a.generation, self.b.generation), (0x1234, 0xFFFF))
+        for board in (self.a, self.b):
+            self.assertTrue(board.applies)
+            self.assertTrue(all(len(payload) == 52 for payload in board.applies))
+            self.assertTrue(all(payload[38:40] == b"\x00\x00" for payload in board.applies))
+
+    def test_same_mac_generation_change_blocks_apply_even_if_config_matches(self):
+        self.a.generation = 0x1234
+        self.rig.prepare("can")
+        self.a.generation = 0x1235
+        with self.assertRaisesRegex(R.CheckFailed, r"A 绑定代次发生变化"):
+            self.rig.apply(0, replace(self.rig.current[0], can=800000))
+        self.assertFalse(self.a.applies or self.b.applies)
+        self.assertEqual(self.a.cfg, self.a.initial)
+
+    def test_dual_read_checks_generation_by_physical_mac_in_both_directions(self):
+        self.a.generation, self.b.generation = 0x1234, 0xABCD
+        self.rig.prepare("can")
+        raw_a, raw_b = self.a.snapshot(), self.b.snapshot()
+        with patch.object(self.rig.ports[0], "command", return_value=raw_a + raw_b):
+            self.assertEqual(self.rig.read(0).remote.generation, 0xABCD)
+        with patch.object(self.rig.ports[1], "command", return_value=raw_b + raw_a):
+            self.assertEqual(self.rig.read(1).remote.generation, 0x1234)
+
+        bad_b = bytearray(raw_b)
+        struct.pack_into("<H", bad_b, 38, 0xABCE)
+        with patch.object(self.rig.ports[0], "command", return_value=raw_a + bytes(bad_b)), \
+                self.assertRaisesRegex(R.CheckFailed, r"B 绑定代次发生变化"):
+            self.rig.read(0)
+
+        bad_a = bytearray(raw_a)
+        struct.pack_into("<H", bad_a, 38, 0x1235)
+        with patch.object(self.rig.ports[1], "command", return_value=raw_b + bytes(bad_a)), \
+                self.assertRaisesRegex(R.CheckFailed, r"A 绑定代次发生变化"):
+            self.rig.read(1)
+        with patch.object(self.rig.ports[0], "command", return_value=bytes(bad_a)), \
+                self.assertRaisesRegex(R.CheckFailed, r"A 绑定代次发生变化"):
+            self.rig.read(0)
+        self.assertFalse(self.a.applies or self.b.applies)
+
+    def test_generation_change_blocks_recovery_but_other_board_is_restored(self):
+        self.a.generation, self.b.generation = 0x1234, 0x2345
+        self.rig.prepare("can")
+        target_a = replace(self.a.cfg, can=800000)
+        target_b = replace(self.b.cfg, can=500000)
+        self.rig.apply(0, target_a)
+        self.rig.apply(1, target_b)
+        a_writes, b_writes = len(self.a.applies), len(self.b.applies)
+        self.a.generation = 0x1235
+        with self.assertRaisesRegex(R.CheckFailed, r"A 恢复失败.*绑定代次发生变化"):
+            self.rig.restore()
+        self.assertEqual(len(self.a.applies), a_writes)
+        self.assertEqual(self.a.cfg, target_a)
+        self.assertEqual((self.b.cfg, self.b.active), (self.b.initial, self.b.initial))
+        self.assertEqual(len(self.b.applies), b_writes + 1)
+        self.assertEqual(self.b.generation, 0x2345)
+
+    def test_unwritten_generation_change_fails_final_review_without_writes(self):
+        self.a.generation = 0x0102
+        self.rig.prepare("can")
+        self.a.generation = 0x0103
+        with self.assertRaisesRegex(R.CheckFailed, r"A 结束复核失败.*绑定代次发生变化"):
+            self.rig.restore()
+        self.assertFalse(self.a.applies or self.b.applies)
+        self.assertEqual(self.a.cfg, self.a.initial)
+
+    def test_generation_split_still_rejects_noncanonical_name_tail(self):
+        self.rig.prepare("can")
+        bad = bytearray(self.a.snapshot())
+        bad[23] = 0x41  # After the name terminator; only bytes 38..39 are metadata.
+        with patch.object(self.rig.ports[0], "command", return_value=bytes(bad)), \
+                self.assertRaisesRegex(R.CheckFailed, "参数无法无损重编码"):
+            self.rig.read(0)
+        self.assertFalse(self.a.applies or self.b.applies)
 
     def test_220_still_verifies_rate_and_queued_stats(self):
         for board in (self.a, self.b):
