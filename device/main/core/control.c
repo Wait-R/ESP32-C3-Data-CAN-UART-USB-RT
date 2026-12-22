@@ -190,8 +190,8 @@ void guarded_command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data,
 /**
  * @brief 退出本端配置会话。
  *
- * 清除 host/端口、待发远端请求、测试状态和 LED 试色，清空业务队列并更新
- * 代次；然后启动 110 ms 延迟窗口。c3_tick() 在超时且没有待发应答时调用
+ * 清除 host/端口、待发远端请求、测试状态和 LED 试色，进入 110 ms 释放
+ * 窗口后清空业务队列并更新代次。c3_tick() 在超时且没有待发应答时调用
  * apply_hw() 重新应用硬件配置。
  */
 void leave_config(void)
@@ -203,6 +203,7 @@ void leave_config(void)
     g.req_n = 0;
     g.test.kind = 0;
     g.active_led = false;
+    g.local_release = true;
     g.delayed = true;
     g.deadline = g.now + 110;
     purge(true);
@@ -245,6 +246,7 @@ void end_guest(void)
     g.guest = false;
     g.reply_n = 0;
     g.active_test = false;
+    g.local_release = false;
     g.delayed = true;
     g.deadline = g.now + 110;
 }

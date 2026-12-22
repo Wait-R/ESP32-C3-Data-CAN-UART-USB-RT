@@ -216,7 +216,7 @@ static size_t usb_limit = 1024;
 #define uart_set_pin(a, b, c, d, e) 0
 #define uart_set_rx_full_threshold(h, l) 0
 #define uart_set_rx_timeout(h, n) 0
-#define uart_tx_chars(h, b, n) 0
+#define uart_tx_chars(h, b, n) wire(C3_UART, (const uint8_t *)(b), n)
 #define uart_flush_input(h) ((void)0)
 #define uart_ll_txfifo_rst(h) ((void)0)
 #define uart_read_bytes(h, b, n, t) 0
@@ -488,6 +488,107 @@ static void manage_usb(unsigned op, const void *data, unsigned len, unsigned cod
     A.n = 0;
 }
 
+static void read_config(uint8_t cfg[CFG])
+{
+    manage_usb(READ, NULL, 0, 0);
+    memcpy(cfg, A.data + 15, CFG);
+    cfg[38] = cfg[39] = 0;
+}
+
+static void apply_transition_test(void)
+{
+    uint8_t cfg[CFG];
+    unsigned starts = attempts;
+    manage_usb(ENTER, key, sizeof key, 0);
+    read_config(cfg);
+    manage_usb(APPLY, cfg, CFG, 0);
+    cfg[0] = 'X';
+    cfg[34] = 12;
+    manage_usb(APPLY, cfg, CFG, 0);
+    assert(wired_bus && attempts == starts && cfg_now.led == 12);
+    wr32(cfg + 44, 250000);
+    cfg[29] = 1;
+    fail_config = 0;
+    manage_usb(APPLY, cfg, CFG, 5);
+    assert(wired_bus && cfg_now.can == 500000 && !cfg_now.listen && attempts == starts);
+    // IRQ belongs to the old node even when consumed by the successful save.
+    cbs.on_error(wired_bus, &(twai_error_event_data_t){.err_flags = {.form_err = true}}, callback_cookie);
+    manage_usb(APPLY, cfg, CFG, 0);
+    assert(!wired_bus && cfg_now.can == 250000 && cfg_now.listen);
+    bool found = false;
+    for (unsigned j = 0; j < g.history.used; ++j) {
+        const HistoryItem *item = &g.history.queue[j];
+        const uint8_t *p = item->bytes;
+        if (item->kind == HIST_CAN && p[12] == 21) {
+            assert(p[13] == 6 && rd32(p + 24) == 500000 && !(p[14] & 8));
+            found = true;
+        }
+    }
+    assert(found);
+    wr32(cfg + 44, 125000);
+    manage_usb(APPLY, cfg, CFG, 0);
+    wr32(cfg + 44, 250000);
+    manage_usb(APPLY, cfg, CFG, 0);
+    tick_hw(300);
+    assert(!wired_bus && attempts == starts);
+    manage_usb(LEAVE, NULL, 0, 0);
+    tick_hw(109);
+    assert(g.delayed && !wired_bus);
+    tick_hw(2);
+    assert(wired_bus && attempts == starts + 1 && node_config.bit_timing.bitrate == 250000);
+    assert(node_config.flags.enable_listen_only && node_config.io_cfg.tx == GPIO_NUM_NC);
+    manage_usb(ENTER, key, sizeof key, 0);
+    cfg[29] = 0;
+    manage_usb(APPLY, cfg, CFG, 0);
+    assert(!wired_bus);
+    c3_usb_lost(now);
+    tick_hw(111);
+    assert(wired_bus && !node_config.flags.enable_listen_only);
+    manage_usb(ENTER, key, sizeof key, 0);
+    cfg[24] = 5;
+    manage_usb(APPLY, cfg, CFG, 0);
+    assert(!wired_bus);
+    manage_usb(LEAVE, NULL, 0, 0);
+    tick_hw(111);
+    assert(!wired_bus && wired_current.mode == 5);
+    manage_usb(ENTER, key, sizeof key, 0);
+    cfg[24] = 6;
+    wr32(cfg + 44, 500000);
+    manage_usb(APPLY, cfg, CFG, 0);
+    tick_hw(59999);
+    assert(g.host && !wired_bus);
+    tick_hw(112);
+    assert(!c3_paused() && wired_bus && node_config.bit_timing.bitrate == 500000);
+    starts = attempts;
+    unsigned ops[] = {ENTER, APPLY, LEAVE};
+    for (unsigned i = 0; i < 3; ++i) {
+        A.n = 0;
+        unsigned n = management_frame(host, ops[i], 45, i == 0 ? key : cfg, i == 0 ? 16 : i == 1 ? CFG : 0);
+        c3_input(C3_UART, host, n, now);
+        tick_hw(1);
+        assert(A.port == C3_UART && A.n == 19 && !A.data[14] && A.data[9] == (ops[i] | 128));
+    }
+    tick_hw(111);
+    assert(!c3_paused() && wired_bus && starts == attempts);
+    manage_usb(ENTER, key, sizeof key, 0);
+    g.hot = true;
+    manage_usb(LEAVE, NULL, 0, 0);
+    tick_hw(111);
+    assert(c3_paused() && !wired_bus && !c3_config_holds_can());
+    g.hot = false;
+    tick_hw(1);
+    assert(wired_bus);
+    g.guest = true;
+    end_guest();
+    assert(g.delayed && !c3_config_holds_can());
+    tick_hw(1);
+    assert(!wired_bus);
+    tick_hw(110);
+    assert(!c3_paused() && wired_bus);
+    A.n = 0;
+    puts("PASS real USB/UART APPLY, NVS failure, old fault context, multiple saves, listen, timeout and USB loss");
+}
+
 static void rx_pause_test(void)
 {
     apply_hw();
@@ -582,7 +683,8 @@ int main(void)
     test_hal = hal;
     test_hal.apply = wired_apply;
     test_hal.flush = wired_flush;
-    test_hal.resume_can = wired_resume_can;
+    test_hal.sync_can = wired_sync_can;
+    test_hal.can_runtime = wired_can_runtime;
     test_hal.write = wired_write;
     test_hal.can = wired_can;
     cfg_now.mode = 6;
@@ -605,6 +707,7 @@ int main(void)
         printf("PASS %u brp=%u tseg1=%u tseg2=%u sjw=%u\n", rates[i], bt.brp, bt.tseg_1, bt.tseg_2, bt.sjw);
     }
     assert(node_config.fail_retry_cnt == 0);
+    apply_transition_test();
     // A local configuration session must not add a stop pulse to the bus when
     // CAN settings are unchanged. Keep this distinct from all other pauses.
     uint8_t host_frame[1042];

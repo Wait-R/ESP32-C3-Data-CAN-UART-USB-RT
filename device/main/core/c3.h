@@ -104,8 +104,10 @@ typedef struct {
     unsigned (*actual_rate)(void);
     /** 原始循环日志。旧分区表没有两个对应分区时仅保留本次运行的寿命计数。 */
     const JournalIO *diag, *trend;
-    /** 释放窗口结束后同步已保留节点的接收许可。 */
-    void (*resume_can)(void);
+    /** 仅在保存已确认后比对运行参数，释放时同步接收许可，不切换 UART。 */
+    void (*sync_can)(const C3Config *target);
+    /** 返回正在工作的控制器配置，未启动时返回 NULL。仅限核心任务使用。 */
+    const C3Config *(*can_runtime)(void);
 } C3Hal;
 
 /**

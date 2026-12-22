@@ -59,4 +59,5 @@ size_t wired_write(unsigned port, const uint8_t *data, size_t len);
 bool wired_can(const C3Can *frame);
 /** @brief 隔离 CAN 收发并清空 UART/USB 业务。普通配置可保留无在途发送的节点。 */
 void wired_flush(void);
-void wired_resume_can(void);
+void wired_sync_can(const C3Config *target);
+const C3Config *wired_can_runtime(void);

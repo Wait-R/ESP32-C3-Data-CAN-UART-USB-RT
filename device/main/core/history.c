@@ -255,8 +255,13 @@ void history_event(unsigned code, unsigned count)
     if (!h->ready)
         return;
     unsigned kind = ((code >= 19 && code <= 25) || (code >= 30 && code <= 35)) ? HIST_CAN : HIST_EVENT;
+    // A saved target can differ from the retiring controller. An initial
+    // start failure has no active controller and belongs to the target.
+    const C3Config *ctx = kind == HIST_CAN && g.h->can_runtime ? g.h->can_runtime() : NULL;
+    if (!ctx)
+        ctx = &cfg_now;
     unsigned flags = (g.synced && g.linked && !g.standalone) | (g.radio_on << 1) |
-                     (g.hot << 2) | (cfg_now.listen << 3) | ((g.host || g.guest) << 4) |
+                     (g.hot << 2) | (ctx->listen << 3) | ((g.host || g.guest) << 4) |
                      ((g.sensor != 0) << 5);
     // 同种风暴只更新次数；保留首次观测的时间和环境，不合并跨模式/速率的故障。
     if (noisy(kind, code)) {
@@ -272,8 +277,8 @@ void history_event(unsigned code, unsigned count)
             // Bus-Off into one that preceded a recovery, or vice versa.
             if (kind == HIST_CAN && can_transition(p[12]) && p[12] != code)
                 break;
-            if (!item->pending && p[12] == code && p[13] == cfg_now.mode &&
-                !((p[14] ^ flags) & (4 | 8 | 32)) && rd32(p + 24) == cfg_now.can) {
+            if (!item->pending && p[12] == code && p[13] == ctx->mode &&
+                !((p[14] ^ flags) & (4 | 8 | 16 | 32)) && rd32(p + 24) == ctx->can) {
                 uint32_t old = rd32(p + 20);
                 wr32(p + 20, count > UINT32_MAX - old ? UINT32_MAX : old + count);
                 return;
@@ -284,13 +289,13 @@ void history_event(unsigned code, unsigned count)
     if (!p)
         return;
     p[12] = code;
-    p[13] = cfg_now.mode;
+    p[13] = ctx->mode;
     p[14] = flags;
     p[15] = g.radio_on ? g.active_rate : 0;
     wr16(p + 16, g.temp);
     p[18] = (g.linked || code == DISCONNECTED) && !g.standalone ? g.rssi : 0;
     wr32(p + 20, count);
-    wr32(p + 24, cfg_now.can);
+    wr32(p + 24, ctx->can);
     if (code == HOT || code == COOL || code == HIST_BOOT)
         h->flush = h->used;
 }

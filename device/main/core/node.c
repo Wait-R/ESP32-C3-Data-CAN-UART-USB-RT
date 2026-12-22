@@ -217,6 +217,10 @@ bool save_config(const C3Config *c)
     next.cfg = *c;
     if (!persist(&next))
         return false;
+    // A dual transaction also calls persist() for provisional storage.
+    // Only a successful single APPLY or change.c activation changes hardware.
+    if (g.h->sync_can)
+        g.h->sync_can(&cfg_now);
     event(SAVED);
     return true;
 }
@@ -260,27 +264,46 @@ void purge(bool rotate)
     g.last_heart = g.now - 1000;
 }
 
-/**
- * @brief 查询业务是否应暂停。
- *
- * 本端配置会话、被对端配置、本端过温、配置切换延迟窗口、等待重启、硬件
- * 故障都会暂停业务；无线路径上对端过温或配对试连也会暂停。本地直通
- * 模式（M05～M07）不受对端过温和配对状态影响。
- */
+// Multiple pauses can overlap. Only the local host and its release window
+// may leave an idle controller on the bus. A guest release cannot grant that.
+enum {
+    PAUSE_LOCAL = 1U, PAUSE_GUEST = 2U, PAUSE_HOT = 4U, PAUSE_SWITCH = 8U,
+    PAUSE_REBOOT = 16U, PAUSE_FAULT = 32U, PAUSE_CHANGE = 64U, PAUSE_RADIO = 128U,
+    PAUSE_REMOTE_HOT = 256U, PAUSE_TRIAL = 512U
+};
+
+static unsigned pause_reasons(void)
+{
+    unsigned reasons = g.host ? PAUSE_LOCAL : 0;
+    if (g.delayed)
+        reasons |= g.local_release ? PAUSE_LOCAL : PAUSE_SWITCH;
+    if (g.guest)
+        reasons |= PAUSE_GUEST;
+    if (g.hot)
+        reasons |= PAUSE_HOT;
+    if (g.reboot)
+        reasons |= PAUSE_REBOOT;
+    if (g.fault)
+        reasons |= PAUSE_FAULT;
+    if (change_pending())
+        reasons |= PAUSE_CHANGE;
+    if (!g.standalone && g.radio_fault)
+        reasons |= PAUSE_RADIO;
+    if (!local() && g.remote_hot)
+        reasons |= PAUSE_REMOTE_HOT;
+    if (!local() && g.pair.trial)
+        reasons |= PAUSE_TRIAL;
+    return reasons;
+}
+
 bool c3_paused(void)
 {
-    return g.host || g.guest || g.hot || g.delayed || g.reboot || g.fault || change_pending() ||
-           (!g.standalone && g.radio_fault) ||
-           (!local() && (g.remote_hot || g.pair.trial));
+    return pause_reasons() != 0;
 }
 
 bool c3_config_holds_can(void)
 {
-    if (!(g.host || g.delayed) || g.guest || g.hot || g.reboot || g.fault || change_pending())
-        return false;
-    if (!g.standalone && g.radio_fault)
-        return false;
-    return local() || (!g.remote_hot && !g.pair.trial);
+    return pause_reasons() == PAUSE_LOCAL;
 }
 
 bool wake_radio(void)
@@ -650,8 +673,9 @@ void c3_tick(uint32_t now)
         g.h->flush();
         apply_hw();
         g.delayed = false;
-        if (g.h->resume_can && !c3_paused())
-            g.h->resume_can();
+        g.local_release = false;
+        if (g.h->sync_can && !c3_paused())
+            g.h->sync_can(&cfg_now);
     }
     control_tick();
     wire_tick();

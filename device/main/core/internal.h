@@ -271,6 +271,7 @@ typedef struct {
      */
     uint32_t rx, tx, down_at, contact, last_host, guest_end, deadline, last_heart, last_rate, cool_at;
     uint32_t cool_sample, thermal_retry_at; /**< 最近有效低温采样、下次过温锁存写入重试时间。 */
+    bool local_release; /**< 仅由本机配置退出触发的释放窗口。 */
     bool thermal_pending; /**< 过温停机已生效，等待写入独立的保护记录。 */
     int16_t temp; /**< 当前温度（0.1 ℃）；INT16_MIN 表示采样无效。 */
     int8_t rssi;  /**< 最近一帧对端无线信号强度（dBm）。 */

@@ -203,9 +203,12 @@ static void activate(void)
     if (g.change.kind == CHANGE_PAIR)
         pair_finish(true);
     else {
+        if (g.h->sync_can)
+            g.h->sync_can(&cfg_now);
         event(SAVED);
         if (!g.guest && !g.host) {
             purge(true);
+            g.local_release = false;
             g.delayed = true;
             g.deadline = g.now + 110;
         }

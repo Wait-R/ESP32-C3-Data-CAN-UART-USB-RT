@@ -62,7 +62,7 @@ static void close_rx(void)
     xQueueReset(bus_frames);
 }
 
-void wired_resume_can(void)
+static void wired_resume_can(void)
 {
     if (bus && !c3_paused())
         atomic_fetch_or(&rx_generation, 1U);
@@ -224,6 +224,23 @@ static void stop_bus(void)
 static bool bus_selected(void)
 {
     return current.mode == 2 || (current.mode == 4 && !current.usb_end) || current.mode == 6;
+}
+
+const C3Config *wired_can_runtime(void)
+{
+    return bus ? &current : NULL;
+}
+
+// M02 and M06 ignore the saved M04 role. Changing modes also changes retries.
+void wired_sync_can(const C3Config *target)
+{
+    if (!bus)
+        return;
+    if (current.mode != target->mode || (current.mode == 4 && current.usb_end != target->usb_end) ||
+        current.can != target->can || current.listen != target->listen)
+        stop_bus();
+    else
+        wired_resume_can();
 }
 
 /**
@@ -395,8 +412,8 @@ void wired_init(void)
  * @brief 应用新的有线接口配置。
  *
  * 先校验数据位和校验位，配置 UART1 的波特率、数据位、校验、停止位，并将
- * 接收阈值设为 64 字节、接收超时设为 2 个符号；然后停止 CAN 节点、保存
- * 新配置，并在需要且核心未暂停时启动 CAN。若核心正处于过温/对端过温等
+ * 接收阈值设为 64 字节、接收超时设为 2 个符号。保留参数相同的空闲节点，
+ * 仅在需要且核心未暂停时启动 CAN。若核心正处于过温/对端过温等
  * 暂停状态，则只记录配置并保持节点停止，待恢复后由 poll_bus() 按需重建。
  * @return UART 配置成功时返回 true。CAN 创建失败单独记事件，由 poll_bus 重试。
  */
@@ -418,14 +435,7 @@ bool wired_apply(const C3Config *cfg)
         || uart_set_rx_timeout(TRAFFIC, 2) != ESP_OK) {
         return false;
     }
-    // A read-only configuration session re-applies the same CAN settings.
-    // Leave the running node alone in that case so no stop pulse reaches the
-    // peer; only fields that shape the CAN node require a stop/restart.
-    bool same_can = bus_selected() && current.mode == cfg->mode && current.usb_end == cfg->usb_end &&
-                    current.can == cfg->can && current.listen == cfg->listen;
-    if (!same_can) {
-        stop_bus();
-    }
+    wired_sync_can(cfg);
     current = *cfg;
     // A transient TWAI failure must not set g.fault: that latch pauses poll_bus itself.
     if (bus_selected() && !c3_paused() && !bus)
