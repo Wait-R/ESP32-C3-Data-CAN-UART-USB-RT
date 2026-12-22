@@ -61,7 +61,9 @@ if ($cargoVersion -cne $version) { throw "Desktop Cargo version $cargoVersion di
 $commit = (& git -C $Root rev-parse HEAD 2>$null)
 if ($LASTEXITCODE -ne 0 -or !$commit) { throw 'Cannot read firmware Git commit' }
 $commit = ([string]$commit).Trim()
-if ($commit -notmatch '^[0-9a-f]{40}$') { throw "Invalid Git commit: $commit" }
+# Support repositories using either the classic SHA-1 or SHA-256 object
+# format (the production checkout is SHA-256 and reports a 64-character ID).
+if ($commit -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') { throw "Invalid Git commit: $commit" }
 $branch = (& git -C $Root rev-parse --abbrev-ref HEAD 2>$null)
 if ($LASTEXITCODE -ne 0 -or !$branch) { throw 'Cannot read Git branch' }
 $branch = ([string]$branch).Trim()

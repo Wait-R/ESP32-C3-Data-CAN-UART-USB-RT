@@ -74,7 +74,9 @@ try {
 
     # Git must be clean before a release record is written. The image/build
     # outputs are ignored so tampering with them does not dirty the tree.
-    & git -C $case init --quiet
+    # Match the production checkout's SHA-256 object format so a 64-character
+    # commit ID is exercised instead of only the 40-character SHA-1 form.
+    & git -C $case init --quiet --object-format=sha256
     if ($LASTEXITCODE -ne 0) { throw 'git init failed' }
     & git -C $case config user.name 'C3Link Fixture'
     & git -C $case config user.email 'fixture@example.invalid'
@@ -83,6 +85,7 @@ try {
     & git -C $case commit --quiet -m 'fixture'
     if ($LASTEXITCODE -ne 0) { throw 'git commit failed' }
     $commit = ((& git -C $case rev-parse HEAD) | Select-Object -First 1).Trim()
+    Assert-TestEqual $commit.Length 64 'SHA-256 fixture commit length'
 
     function Write-FixtureFirmware {
         Write-TestImage "$case/device/build/c3link.bin"
