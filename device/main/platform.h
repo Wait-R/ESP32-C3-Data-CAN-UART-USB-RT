@@ -57,5 +57,6 @@ bool wired_apply(const C3Config *cfg);
 size_t wired_write(unsigned port, const uint8_t *data, size_t len);
 /** @brief 提交一帧 CAN 报文（驱动借用缓冲区直到发送完成中断）。 */
 bool wired_can(const C3Can *frame);
-/** @brief 停止 CAN 节点并清空 UART/USB 的待发和接收数据。 */
+/** @brief 隔离 CAN 收发并清空 UART/USB 业务。普通配置可保留无在途发送的节点。 */
 void wired_flush(void);
+void wired_resume_can(void);

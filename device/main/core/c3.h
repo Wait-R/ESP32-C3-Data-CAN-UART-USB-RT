@@ -104,6 +104,8 @@ typedef struct {
     unsigned (*actual_rate)(void);
     /** 原始循环日志。旧分区表没有两个对应分区时仅保留本次运行的寿命计数。 */
     const JournalIO *diag, *trend;
+    /** 释放窗口结束后同步已保留节点的接收许可。 */
+    void (*resume_can)(void);
 } C3Hal;
 
 /**

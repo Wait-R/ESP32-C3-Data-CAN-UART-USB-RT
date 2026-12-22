@@ -232,6 +232,8 @@ bool save_config(const C3Config *c)
 void purge(bool rotate)
 {
     can_purge();
+    // Retire the driver's TX slot immediately after invalidating its ticket.
+    g.h->flush();
     for (unsigned i = 0; i < g.count; i++)
         lost(g.up[(g.first + i) % UP].kind == BYTES ? g.up[(g.first + i) % UP].n : 1, PURGED);
     for (unsigned i = 0; i < g.local_uart.used; i++) {
@@ -256,7 +258,6 @@ void purge(bool rotate)
         g.fence = true;
     }
     g.last_heart = g.now - 1000;
-    g.h->flush();
 }
 
 /**
@@ -649,6 +650,8 @@ void c3_tick(uint32_t now)
         g.h->flush();
         apply_hw();
         g.delayed = false;
+        if (g.h->resume_can && !c3_paused())
+            g.h->resume_can();
     }
     control_tick();
     wire_tick();

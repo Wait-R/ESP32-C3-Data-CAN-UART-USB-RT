@@ -101,7 +101,8 @@ static twai_onchip_node_config_t node_config;
 static twai_event_callbacks_t cbs;
 static twai_frame_t current_rx;
 static const twai_frame_t *pending;
-static C3Can queue[48];
+static void *callback_cookie;
+static uint8_t queue[48][sizeof(C3Can) + sizeof(unsigned)];
 static uint8_t usb_buf[1024];
 static int twai_new_node_onchip(const twai_onchip_node_config_t *c, void **out)
 {
@@ -159,19 +160,20 @@ static int twai_node_receive_from_isr(void *handle, twai_frame_t *m)
         memcpy(m->buffer, current_rx.buffer, m->header.dlc);
     return ESP_OK;
 }
-static int push_rx(const C3Can *f)
+static int push_rx(const void *f, size_t len)
 {
+    assert(len == sizeof queue[0]);
     if (nevents == 48)
         return pdFALSE;
-    queue[nevents++] = *f;
+    memcpy(queue[nevents++], f, len);
     return pdTRUE;
 }
 static int pop_rx_checked(int handle, void *out, size_t len)
 {
-    if (handle != 2 || len < sizeof(C3Can) || !nevents)
+    if (handle != 2 || len != sizeof queue[0] || !nevents)
         return pdFALSE;
-    memcpy(out, queue, sizeof(C3Can));
-    memmove(queue, queue + 1, (--nevents) * sizeof(C3Can));
+    memcpy(out, queue, len);
+    memmove(queue, queue + 1, (--nevents) * len);
     return pdTRUE;
 }
 static int read_usb(uint8_t *b, unsigned n)
@@ -185,7 +187,7 @@ static int read_usb(uint8_t *b, unsigned n)
     }
     return 0;
 }
-#define xQueueSendFromISR(h, f, w) push_rx(f)
+#define xQueueSendFromISR(h, f, w) push_rx(f, sizeof(*(f)))
 #define xQueueReceiveFromISR(h, f, w) pop_rx_checked(h, f, sizeof(*(f)))
 #define xQueueReceive(h, f, t) pop_rx_checked(h, f, sizeof(*(f)))
 #define xQueueReset(h)                                                                                       \
@@ -199,7 +201,7 @@ static uint32_t clock_ms(void) { return now; }
 #define gpio_set_level(h, v) 0
 #define gpio_set_direction(h, d) 0
 #define twai_node_reconfig_timing(h, b, c) (bt = *(b), 0)
-#define twai_node_register_event_callbacks(h, c, ctx) (cbs = *(c), 0)
+#define twai_node_register_event_callbacks(h, c, ctx) (callback_cookie = (ctx), cbs = *(c), 0)
 #define twai_node_enable(h) 0
 #define twai_node_get_info(h, s, d) ((s)->state = hw_state, 0)
 #define usb_serial_jtag_driver_install(c) ((void)(c), 0)
@@ -237,14 +239,14 @@ static void rx_in(unsigned id)
 {
     static uint8_t b[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     current_rx = (twai_frame_t){.header = {.id = id, .dlc = 8}, .buffer = b, .buffer_len = 8};
-    cbs.on_rx_done(wired_bus, NULL, NULL);
+    cbs.on_rx_done(wired_bus, NULL, callback_cookie);
     received++;
 }
 static void complete_tx(bool ok)
 {
     assert(pending);
     pending = NULL;
-    cbs.on_tx_done(wired_bus, &(twai_tx_done_event_data_t){.is_tx_success = ok}, NULL);
+    cbs.on_tx_done(wired_bus, &(twai_tx_done_event_data_t){.is_tx_success = ok}, callback_cookie);
 }
 static void usb_in(unsigned id)
 {
@@ -264,7 +266,7 @@ static void change_state(int target)
     twai_state_change_event_data_t event = {.old_sta = hw_state, .new_sta = target};
     hw_state = target;
     assert(cbs.on_state_change);
-    cbs.on_state_change(wired_bus, &event, NULL);
+    cbs.on_state_change(wired_bus, &event, callback_cookie);
     if (target == TWAI_ERROR_ACTIVE)
         pending = NULL; // IDF releases the previous TX slot when recovery completes
 }
@@ -292,7 +294,7 @@ static void recovery_test(void)
     for (unsigned i = 0; i < 32; ++i) {
         usb_in(0x123);
         tick_hw(1);
-        cbs.on_error(wired_bus, &(twai_error_event_data_t){.err_flags = {.bit_err = true}}, NULL);
+        cbs.on_error(wired_bus, &(twai_error_event_data_t){.err_flags = {.bit_err = true}}, callback_cookie);
         complete_tx(false);
         tick_hw(1);
     }
@@ -473,6 +475,105 @@ static void stats_queue_test(void)
     cfg_now.usb_end = 0;
     puts("PASS M06 and M04 stats FIFO, bounded overflow, partial USB writes, data and receipt fairness");
 }
+// Exercise the USB parser, acknowledgments, and the actual 110 ms release window.
+static void manage_usb(unsigned op, const void *data, unsigned len, unsigned code)
+{
+    A.n = 0;
+    usb_n = management_frame(usb_buf, op, 99, data, len);
+    tick_hw(1);
+    if (g.answer_n)
+        tick_hw(3);
+    assert(A.n >= 19 && A.data[9] == (op | 128) && A.data[14] == code);
+    assert(rd32(A.data + A.n - 4) == checksum(A.data + 8, A.n - 12));
+    A.n = 0;
+}
+
+static void rx_pause_test(void)
+{
+    apply_hw();
+    const unsigned bursts[] = {48, 1, 32, 256};
+    unsigned starts = attempts;
+    for (unsigned i = 0; i < 1000; i++) {
+        unsigned seen = g.can_counts[CAN_RECEIVED], drops = g.can_counts[CAN_RX_LOST];
+        BusRx stale = {.generation = atomic_load(&rx_generation)};
+        rx_in(0x112); // already queued when the host enters
+        manage_usb(ENTER, key, sizeof key, 0);
+        assert(wired_bus && c3_paused());
+        rx_in(0x113);
+        manage_usb(READ, NULL, 0, 0);
+        manage_usb(LEAVE, NULL, 0, 0);
+        tick_hw(109);
+        assert(g.delayed && c3_paused());
+        for (unsigned j = 0; j < bursts[i % 4]; ++j)
+            rx_in(0x201);
+        now++;
+        wired_poll();
+        rx_in(0x5aa); // ISR between the final poll and release tick
+        c3_tick(now);
+        assert(!c3_paused() && attempts == starts);
+        assert(push_rx(&stale, sizeof stale)); // simulate a late queue insertion
+        rx_in(0x304);
+        tick_hw(3);
+        assert(g.can_counts[CAN_RECEIVED] == seen + 1 && g.can_counts[CAN_RX_LOST] == drops);
+        assert(A.n == 32 && rd32(A.data + 16) == 0x304 && !nevents);
+    }
+    puts("PASS 1000 real ENTER/READ/LEAVE cycles, paused RX bursts, release ISR and fresh first frame");
+}
+
+static void tx_pause_test(void)
+{
+    // M06, M02 and the CAN end of M04 share the same hardware slot.
+    for (unsigned mode = 6; mode >= 2; mode -= 2) {
+        cfg_now.mode = mode;
+        cfg_now.usb_end = 0;
+        A.powered = g.radio_on;
+        apply_hw();
+        const uint8_t body[] = {0, 1, 0x23, 1, 0, 0, 42};
+        assert(wired_bus && node_config.fail_retry_cnt == (mode == 6 ? 0 : -1));
+        assert(can_enqueue(C3_CAN, body, sizeof body, mode == 2 ? 0 : 67));
+        can_tick();
+        assert(pending && transmitting);
+        unsigned aborts = g.can_counts[CAN_ABORTED];
+        void *old = callback_cookie;
+        manage_usb(ENTER, key, sizeof key, 0);
+        tick_hw(300);
+        assert(!pending && !transmitting && !wired_bus && !g.cq.active);
+        assert(g.can_counts[CAN_ABORTED] == aborts + 1);
+        manage_usb(LEAVE, NULL, 0, 0);
+        tick_hw(111);
+        assert(!pending && wired_bus && !A.n);
+        assert(can_enqueue(C3_CAN, body, sizeof body, mode == 2 ? 0 : 68));
+        can_tick();
+        cbs.on_tx_done(wired_bus, &(twai_tx_done_event_data_t){.is_tx_success = true}, old);
+        tick_hw(1);
+        assert(pending && transmitting && g.cq.active == (mode == 2 ? 0 : 68));
+        complete_tx(true);
+        tick_hw(1);
+    }
+    cfg_now.mode = 6;
+    apply_hw();
+    unsigned ok = g.can_counts[CAN_OK], aborted = g.can_counts[CAN_ABORTED];
+    ticket_in(0x123, 75);
+    tick_hw(1);
+    complete_tx(true); // completion latched before ENTER, consumed during flush
+    manage_usb(ENTER, key, sizeof key, 0);
+    assert(g.can_counts[CAN_OK] == ok + 1 && g.can_counts[CAN_ABORTED] == aborted);
+    manage_usb(LEAVE, NULL, 0, 0);
+    tick_hw(111);
+    assert(!A.n && !g.cq.results.used);
+    ticket_in(0x123, 76);
+    tick_hw(1);
+    change_state(TWAI_ERROR_BUS_OFF);
+    tick_hw(250);
+    assert(recovering && pending);
+    manage_usb(ENTER, key, sizeof key, 0);
+    assert(!wired_bus && !recovering && !pending && g.can_counts[CAN_ABORTED] == aborted + 1);
+    manage_usb(LEAVE, NULL, 0, 0);
+    tick_hw(111);
+    assert(wired_bus && !pending && !A.n);
+    puts("PASS M02/M04/M06 in-flight TX cancelled, completed TX counted once, no stale receipts");
+}
+
 int main(void)
 {
     static const uint8_t mac[] = {2, 1, 2, 3, 4, 0};
@@ -481,6 +582,7 @@ int main(void)
     test_hal = hal;
     test_hal.apply = wired_apply;
     test_hal.flush = wired_flush;
+    test_hal.resume_can = wired_resume_can;
     test_hal.write = wired_write;
     test_hal.can = wired_can;
     cfg_now.mode = 6;
@@ -668,7 +770,7 @@ int main(void)
         tick_hw(10);
         assert(pending && !A.n);
         if (i)
-            cbs.on_error(wired_bus, &(twai_error_event_data_t){.err_flags = {.ack_err = true}}, NULL);
+            cbs.on_error(wired_bus, &(twai_error_event_data_t){.err_flags = {.ack_err = true}}, callback_cookie);
         complete_tx(!i);
         tick_hw(1);
         assert(A.n == 19 && A.data[9] == CAN_RESULT && rd16(A.data + 10) == 44 + i);
@@ -686,5 +788,7 @@ int main(void)
     recovery_stop_test();
     event_test();
     stats_queue_test();
+    rx_pause_test();
+    tx_pause_test();
     return 0;
 }

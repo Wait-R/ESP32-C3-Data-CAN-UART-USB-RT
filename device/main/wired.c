@@ -45,11 +45,35 @@ static atomic_uint bus_off_seen, recovery_complete;
 static uint32_t last_start, last_status;
 static bool recovering; // only the core task starts and retires a recovery
 
+// Only the main task changes these generations. The ISR never reads core state.
+// Odd RX generations accept payloads. Preserve the generation across the queue
+// in case an ISR sampled the old permission just before a flush.
+typedef struct {
+    C3Can frame;
+    unsigned generation;
+} BusRx;
+static atomic_uint rx_generation, node_generation;
+
+static void close_rx(void)
+{
+    unsigned generation = atomic_load(&rx_generation);
+    if (generation & 1U)
+        atomic_store(&rx_generation, generation + 1U);
+    xQueueReset(bus_frames);
+}
+
+void wired_resume_can(void)
+{
+    if (bus && !c3_paused())
+        atomic_fetch_or(&rx_generation, 1U);
+}
+
 static bool IRAM_ATTR bus_state(twai_node_handle_t node, const twai_state_change_event_data_t *event,
                                 void *ctx)
 {
     (void)node;
-    (void)ctx;
+    if ((uintptr_t)ctx != atomic_load(&node_generation))
+        return false;
     if (event->new_sta == TWAI_ERROR_BUS_OFF) {
         if (!atomic_exchange(&bus_off_seen, 1))
             atomic_fetch_add(&bus_faults[C3_CAN_BUS_OFF], 1);
@@ -64,7 +88,8 @@ static bool IRAM_ATTR bus_state(twai_node_handle_t node, const twai_state_change
 static bool IRAM_ATTR bus_error(twai_node_handle_t node, const twai_error_event_data_t *event, void *ctx)
 {
     (void)node;
-    (void)ctx;
+    if ((uintptr_t)ctx != atomic_load(&node_generation))
+        return false;
     twai_error_flags_t f = event->err_flags;
     C3CanFault kind = f.arb_lost ? C3_CAN_ARB_LOST : f.ack_err ? C3_CAN_NO_ACK :
                       f.bit_err ? C3_CAN_BIT_ERROR : (f.form_err || f.stuff_err) ? C3_CAN_FRAME_ERROR :
@@ -110,22 +135,26 @@ static void report_bus(uint32_t now)
 static bool IRAM_ATTR rx_done(twai_node_handle_t node, const twai_rx_done_event_data_t *event, void *ctx)
 {
     (void)event;
-    (void)ctx;
-    C3Can f = {0};
-    twai_frame_t msg = {.buffer = f.data, .buffer_len = sizeof f.data};
-    if (twai_node_receive_from_isr(node, &msg) != ESP_OK || msg.header.dlc > 8 || msg.header.fdf) {
+    if ((uintptr_t)ctx != atomic_load(&node_generation))
+        return false;
+    BusRx item = {.generation = atomic_load(&rx_generation)};
+    twai_frame_t msg = {.buffer = item.frame.data, .buffer_len = sizeof item.frame.data};
+    esp_err_t err = twai_node_receive_from_isr(node, &msg);
+    if (!(item.generation & 1U))
+        return false; // drained intentionally, not a peripheral overflow
+    if (err != ESP_OK || msg.header.dlc > 8 || msg.header.fdf) {
         atomic_fetch_add(&bus_drops, 1);
         return false;
     }
-    f.id = msg.header.id;
-    f.dlc = msg.header.dlc;
-    f.ext = msg.header.ide;
-    f.rtr = msg.header.rtr;
+    item.frame.id = msg.header.id;
+    item.frame.dlc = msg.header.dlc;
+    item.frame.ext = msg.header.ide;
+    item.frame.rtr = msg.header.rtr;
     BaseType_t wake = pdFALSE;
-    if (xQueueSendFromISR(bus_frames, &f, &wake) != pdTRUE) {
-        C3Can discarded;
+    if (xQueueSendFromISR(bus_frames, &item, &wake) != pdTRUE) {
+        BusRx discarded;
         xQueueReceiveFromISR(bus_frames, &discarded, &wake);
-        xQueueSendFromISR(bus_frames, &f, &wake);
+        xQueueSendFromISR(bus_frames, &item, &wake);
         atomic_fetch_add(&bus_drops, 1);
     }
     return wake == pdTRUE;
@@ -139,7 +168,8 @@ static bool IRAM_ATTR rx_done(twai_node_handle_t node, const twai_rx_done_event_
 static bool IRAM_ATTR tx_done(twai_node_handle_t node, const twai_tx_done_event_data_t *event, void *ctx)
 {
     (void)node;
-    (void)ctx;
+    if ((uintptr_t)ctx != atomic_load(&node_generation))
+        return false;
     atomic_store(&completion, event->is_tx_success ? 1 : -1);
     return false;
 }
@@ -152,7 +182,7 @@ static bool IRAM_ATTR tx_done(twai_node_handle_t node, const twai_tx_done_event_
  */
 static void recessive(void)
 {
-    // Detach TWAI TX completely for listen-only, inactive routes and configuration.
+    // Listen-only and inactive nodes leave TX recessive.
     ESP_ERROR_CHECK(gpio_reset_pin(CAN_TX));
     ESP_ERROR_CHECK(gpio_set_level(CAN_TX, 1));
     ESP_ERROR_CHECK(gpio_set_direction(CAN_TX, GPIO_MODE_OUTPUT));
@@ -166,6 +196,7 @@ static void recessive(void)
  */
 static void stop_bus(void)
 {
+    close_rx();
     if (bus) {
         // Merely disabling a node can resume its previous transmission when re-enabled.
         esp_err_t disabled = twai_node_disable(bus);
@@ -176,6 +207,7 @@ static void stop_bus(void)
             deleted = twai_node_delete(bus);
         }
         ESP_ERROR_CHECK(deleted);
+        atomic_fetch_add(&node_generation, 1U);
         report_bus(clock_ms());
         bus = NULL;
         recovering = false;
@@ -186,7 +218,6 @@ static void stop_bus(void)
             transmitting = false;
         }
     }
-    xQueueReset(bus_frames);
 }
 
 /** @brief 当前配置是否需要启用 CAN 节点（M02，或用 CAN 作为本端入口的 M04、M06）。 */
@@ -254,12 +285,14 @@ static bool start_bus(uint32_t now)
         c3_can_fault(C3_CAN_START_ERROR, 1, now);
         return false;
     }
-    if (!set_bus_timing() || twai_node_register_event_callbacks(bus, &callbacks, NULL) != ESP_OK
+    void *cookie = (void *)(uintptr_t)atomic_load(&node_generation);
+    if (!set_bus_timing() || twai_node_register_event_callbacks(bus, &callbacks, cookie) != ESP_OK
         || twai_node_enable(bus) != ESP_OK) {
         stop_bus();
         c3_can_fault(C3_CAN_START_ERROR, 1, now);
         return false;
     }
+    wired_resume_can();
     return true;
 }
 
@@ -296,8 +329,8 @@ bool wired_can(const C3Can *f)
 /**
  * @brief 维护 CAN 节点并读取接收帧。
  *
- * 每次调用先上报中断错误及丢弃计数。若当前配置不需要 CAN 或核心暂停则
- * 停止节点；节点不存在时每 250 ms 尝试重建一次。运行中每 250 ms 检查
+ * 每次调用先上报中断错误及丢弃计数。普通本机配置可保留空闲节点。
+ * 非暂停状态下节点不存在时每 250 ms 尝试重建一次。运行中每 250 ms 检查
  * 是否需要发起恢复，恢复期间由状态回调通知完成。
  * 每次最多从接收队列取 32 帧送入 c3_can()，避免单次轮询占用过久。
  */
@@ -333,9 +366,10 @@ static void poll_bus(uint32_t now)
             recovering = twai_node_recover(bus) == ESP_OK;
         }
     }
-    C3Can f;
-    for (int i = 0; i < 32 && xQueueReceive(bus_frames, &f, 0) == pdTRUE; ++i) {
-        c3_can(&f, now);
+    BusRx item;
+    for (int i = 0; i < 32 && xQueueReceive(bus_frames, &item, 0) == pdTRUE; ++i) {
+        if (item.generation == atomic_load(&rx_generation) && (item.generation & 1U))
+            c3_can(&item.frame, now);
     }
 }
 
@@ -349,7 +383,7 @@ static void poll_bus(uint32_t now)
 void wired_init(void)
 {
     recessive();
-    bus_frames = xQueueCreate(48, sizeof(C3Can));
+    bus_frames = xQueueCreate(48, sizeof(BusRx));
     ESP_ERROR_CHECK(bus_frames ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb_config));
     // No software TX queue on UART1. The core owns all bytes not yet handed to the FIFO.
@@ -427,7 +461,8 @@ size_t wired_write(unsigned port, const uint8_t *data, size_t size)
 /**
  * @brief 清空有线端口的在途数据。
  *
- * 停止 CAN 节点，并把 last_start 回拨 250 ms，使下一次 poll_bus() 若路径
+ * 禁止 CAN 业务入队。仅保留普通本机配置时没有在途发送的节点。
+ * 把 last_start 回拨 250 ms，使下一次 poll_bus() 若路径
  * 仍需要 CAN 时可立即重建。清空 UART1 接收 FIFO 和事件队列；只有上次
  * 写出过业务数据时才复位 UART TX FIFO。USB 先尝试不等待地确认发送完成：
  * 若仍有在途数据则卸载并重新安装软件驱动环形缓冲（不卸载 USB 外设）；
@@ -435,7 +470,11 @@ size_t wired_write(unsigned port, const uint8_t *data, size_t size)
  */
 void wired_flush(void)
 {
-    if (!c3_config_holds_can())
+    close_rx();
+    // A latched completion is final. Otherwise delete the node to cancel
+    // outstanding hardware retries. Disabling alone could replay the frame.
+    report_bus(clock_ms());
+    if (transmitting || !c3_config_holds_can())
         stop_bus();
     last_start = clock_ms() - 250;
     uart_flush_input(TRAFFIC);

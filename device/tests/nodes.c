@@ -206,7 +206,7 @@ static const JournalIO log_io = {NULL, log_read, log_write, log_erase};
 static const JournalIO trend_io = {"trend", log_read, log_write, log_erase};
 static const C3Hal hal = {load,  save,  apply, radio,   send_air, wire, bus,
                           flush, color, rng,   restart, digest,   pub,  secret, radio_power, actual_rate,
-                          &log_io, &trend_io};
+                          &log_io, &trend_io, NULL};
 static void boot(unsigned i)
 {
     pick(i);
