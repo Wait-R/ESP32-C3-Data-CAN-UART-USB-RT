@@ -503,6 +503,53 @@ int main(void)
         printf("PASS %u brp=%u tseg1=%u tseg2=%u sjw=%u\n", rates[i], bt.brp, bt.tseg_1, bt.tseg_2, bt.sjw);
     }
     assert(node_config.fail_retry_cnt == 0);
+    // A local configuration session must not add a stop pulse to the bus when
+    // CAN settings are unchanged. Keep this distinct from all other pauses.
+    uint8_t host_frame[1042];
+    unsigned host_len = management_frame(host_frame, ENTER, 35, key, sizeof key);
+    for (unsigned i = 0; i < host_len; ++i)
+        c3_input(C3_USB, host_frame + i, 1, now);
+    tick_hw(160);
+    assert(g.host && wired_bus && c3_paused() && c3_config_holds_can());
+    unsigned attempts_before = attempts;
+    apply_hw();
+    tick_hw(1);
+    assert(g.host && wired_bus && attempts == attempts_before && node_config.bit_timing.bitrate == 500000);
+    // A changed CAN rate still stops the old node, but the replacement must
+    // wait until the host has left and the 110 ms release window has elapsed.
+    cfg_now.can = 250000;
+    apply_hw();
+    tick_hw(300);
+    assert(g.host && !wired_bus && attempts == attempts_before && wired_current.can == 250000);
+    host_len = management_frame(host_frame, LEAVE, 36, NULL, 0);
+    for (unsigned i = 0; i < host_len; ++i)
+        c3_input(C3_USB, host_frame + i, 1, now);
+    tick_hw(160);
+    assert(!g.host && !g.delayed && wired_bus && wired_current.can == 250000);
+    // A non-configuration pause reason (overtemperature) still drops the node
+    // during a host session; the queued replacement waits for the session exit.
+    host_len = management_frame(host_frame, ENTER, 37, key, sizeof key);
+    for (unsigned i = 0; i < host_len; ++i)
+        c3_input(C3_USB, host_frame + i, 1, now);
+    tick_hw(160);
+    assert(g.host && wired_bus);
+    g.hot = true;
+    tick_hw(1);
+    assert(g.host && !wired_bus);
+    g.hot = false;
+    tick_hw(1);
+    assert(g.host && !wired_bus);
+    host_len = management_frame(host_frame, LEAVE, 38, NULL, 0);
+    for (unsigned i = 0; i < host_len; ++i)
+        c3_input(C3_USB, host_frame + i, 1, now);
+    tick_hw(160);
+    assert(!g.host && wired_bus && wired_current.can == 250000);
+    cfg_now.can = 500000;
+    apply_hw();
+    tick_hw(1);
+    assert(wired_bus && node_config.bit_timing.bitrate == 500000);
+    puts("PASS config host keeps same-CAN node alive; changes and other pauses still stop/restart");
+    A.n = 0;
     stop_bus();
     attempts = 0;
     fail_once = 1;

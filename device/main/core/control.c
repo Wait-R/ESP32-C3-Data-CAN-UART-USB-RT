@@ -203,9 +203,9 @@ void leave_config(void)
     g.req_n = 0;
     g.test.kind = 0;
     g.active_led = false;
-    purge(true);
     g.delayed = true;
     g.deadline = g.now + 110;
+    purge(true);
 }
 
 /**

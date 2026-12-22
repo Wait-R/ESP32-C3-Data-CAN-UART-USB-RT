@@ -304,14 +304,21 @@ bool wired_can(const C3Can *f)
 static void poll_bus(uint32_t now)
 {
     report_bus(now);
-    if (!bus_selected() || c3_paused()) {
+    // A configuration session only pauses payload forwarding. Keep an already
+    // configured CAN node alive (still ACKing the peer) until APPLY changes a
+    // CAN-related field, so merely opening or closing configuration does not
+    // stop TWAI and disturb the other board's error counters.
+    if (!bus_selected() || (c3_paused() && !c3_config_holds_can())) {
         if (bus) {
             stop_bus();
         }
         return;
     }
     if (!bus) {
-        if (now - last_start >= 250) {
+        // A configuration session only keeps an existing node alive. If APPLY
+        // changed CAN settings and stopped it, wait for the session and its
+        // release window to finish before creating the replacement node.
+        if (!c3_paused() && now - last_start >= 250) {
             start_bus(now);
         }
         return;
@@ -377,10 +384,17 @@ bool wired_apply(const C3Config *cfg)
         || uart_set_rx_timeout(TRAFFIC, 2) != ESP_OK) {
         return false;
     }
-    stop_bus();
+    // A read-only configuration session re-applies the same CAN settings.
+    // Leave the running node alone in that case so no stop pulse reaches the
+    // peer; only fields that shape the CAN node require a stop/restart.
+    bool same_can = bus_selected() && current.mode == cfg->mode && current.usb_end == cfg->usb_end &&
+                    current.can == cfg->can && current.listen == cfg->listen;
+    if (!same_can) {
+        stop_bus();
+    }
     current = *cfg;
     // A transient TWAI failure must not set g.fault: that latch pauses poll_bus itself.
-    if (bus_selected() && !c3_paused())
+    if (bus_selected() && !c3_paused() && !bus)
         start_bus(clock_ms());
     return true;
 }
@@ -421,7 +435,8 @@ size_t wired_write(unsigned port, const uint8_t *data, size_t size)
  */
 void wired_flush(void)
 {
-    stop_bus();
+    if (!c3_config_holds_can())
+        stop_bus();
     last_start = clock_ms() - 250;
     uart_flush_input(TRAFFIC);
     xQueueReset(uart_events);

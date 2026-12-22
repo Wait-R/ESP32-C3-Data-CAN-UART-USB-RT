@@ -273,6 +273,15 @@ bool c3_paused(void)
            (!local() && (g.remote_hot || g.pair.trial));
 }
 
+bool c3_config_holds_can(void)
+{
+    if (!(g.host || g.delayed) || g.guest || g.hot || g.reboot || g.fault || change_pending())
+        return false;
+    if (!g.standalone && g.radio_fault)
+        return false;
+    return local() || (!g.remote_hot && !g.pair.trial);
+}
+
 bool wake_radio(void)
 {
     if (g.radio_on)
