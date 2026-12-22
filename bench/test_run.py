@@ -28,6 +28,9 @@ class Clock:
     def sleep(self, duration):
         self.now += duration
 
+    def spin_until(self, deadline):
+        self.now = max(self.now, deadline)
+
 
 class Board:
     """Host-only fake. Saved fields take effect on LEAVE, not on APPLY."""

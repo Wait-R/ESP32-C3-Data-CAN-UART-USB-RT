@@ -259,7 +259,7 @@ class Rig:
                 errors.append(f"{'AB'[i]} {action}失败，{exc}")
         check(not errors, " / ".join(errors))
 
-    def run(self, suite, seconds=10, *, cycles=10):
+    def run(self, suite, seconds=10, *, cycles=10, precise_host=False):
         check(suite in SUITES, "未知测试项目")
         self.prepare(suite.removesuffix("-load"))
         try:
@@ -268,7 +268,7 @@ class Rig:
                 run_can_config(self, cycles)
             elif suite == "can-load":
                 from can_load import run_can_load
-                run_can_load(self, seconds)
+                run_can_load(self, seconds, precise_host=precise_host)
             elif suite in ("uart-load", "radio-load"):
                 from stream_load import run_stream_load
                 run_stream_load(self, seconds, wireless=suite == "radio-load")
@@ -499,6 +499,8 @@ def main(argv=None):
     parser.add_argument("suite", choices=SUITES)
     parser.add_argument("--seconds", type=int, help="仅用于 -load，1 至 600 秒，默认 10")
     parser.add_argument("--cycles", type=int, help="仅用于 can-config，重复 1 至 100 轮，默认 10")
+    parser.add_argument("--precise-host", action="store_true",
+                        help="仅用于 can-load：Windows 全时隙忙等并提升进程/线程优先级，不放宽 5 ms 判据")
     parser.add_argument("--mac-a", required=True, type=normalize_mac)
     parser.add_argument("--mac-b", required=True, type=normalize_mac)
     parser.add_argument("--report", type=Path, help="可选的本地 JSON 验收报告")
@@ -507,6 +509,8 @@ def main(argv=None):
         parser.error("--cycles 仅适用于 can-config，范围 1 至 100")
     if args.seconds is not None and (not args.suite.endswith("-load") or not 1 <= args.seconds <= 600):
         parser.error("--seconds 仅适用于 -load 项目，请填 1 至 600 的整数")
+    if args.precise_host and args.suite != "can-load":
+        parser.error("--precise-host 仅适用于 can-load")
     if args.report and (args.report.suffix.lower() != ".json" or args.report.exists()):
         parser.error("--report 请指定新的 .json 文件，保留已有结果")
     macs = [args.mac_a, args.mac_b]
@@ -521,7 +525,7 @@ def main(argv=None):
                 if args.suite == "can-config":
                     rig.run(args.suite, cycles=args.cycles or 10)
                 else:
-                    rig.run(args.suite, args.seconds or 10)
+                    rig.run(args.suite, args.seconds or 10, precise_host=args.precise_host)
         except (Exception, KeyboardInterrupt) as exc:
             log.fail(args.suite, error=f"{type(exc).__name__} {exc}")
             return 1

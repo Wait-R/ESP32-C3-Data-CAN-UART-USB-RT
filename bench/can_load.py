@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from can_config import switch
+import os
 import struct
 import time
 
@@ -50,17 +51,74 @@ def _read(ports, traffic):
             here.received += 1
 
 
-def _until(ports, traffic, deadline):
+def _spin_until(deadline):
+    """Busy-wait the rest of the slot; the virtual clock uses its own spin hook."""
+    fake_spin = getattr(time, "spin_until", None)
+    if fake_spin is not None:
+        fake_spin(deadline)
+        return
+    while time.perf_counter() < deadline:
+        pass
+
+
+def _boost_host_priority():
+    """Make the opt-in precise host less likely to be preempted on Windows."""
+    if os.name != "nt":
+        return {}, None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.GetCurrentThread.restype = wintypes.HANDLE
+        k.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k.SetPriorityClass.restype = wintypes.BOOL
+        k.GetPriorityClass.argtypes = [wintypes.HANDLE]
+        k.GetPriorityClass.restype = wintypes.DWORD
+        k.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        k.SetThreadPriority.restype = wintypes.BOOL
+        k.GetThreadPriority.argtypes = [wintypes.HANDLE]
+        k.GetThreadPriority.restype = ctypes.c_int
+        process, thread = k.GetCurrentProcess(), k.GetCurrentThread()
+        old_class = k.GetPriorityClass(process)
+        old_priority = k.GetThreadPriority(thread)
+        high_ok = bool(k.SetPriorityClass(process, 0x80))  # HIGH_PRIORITY_CLASS
+        critical_ok = bool(k.SetThreadPriority(thread, 15))  # TIME_CRITICAL
+        info = {"priority_class": hex(k.GetPriorityClass(process)),
+                "thread_priority": k.GetThreadPriority(thread),
+                "high_priority_ok": high_ok, "time_critical_ok": critical_ok}
+        return info, (process, thread, old_class, old_priority)
+    except Exception as exc:
+        return {"priority_error": f"{type(exc).__name__}: {exc}"}, None
+
+
+def _restore_host_priority(state):
+    if state is None:
+        return
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        process, thread, old_class, old_priority = state
+        k.SetPriorityClass(process, old_class)
+        k.SetThreadPriority(thread, old_priority)
+    except Exception:
+        pass
+
+
+def _until(ports, traffic, deadline, *, precise=False):
     # On older Windows/Python pairs monotonic() can tick slower than a slot.
     while True:
         _read(ports, traffic)
         remaining = deadline - time.perf_counter()
         if remaining <= 0:
             return
+        if precise:
+            _spin_until(deadline)
+            return
         time.sleep(min(remaining, 0.002))
 
 
-def run_can_load(rig, seconds=10):
+def run_can_load(rig, seconds=10, *, precise_host=False):
     """Call inside Rig.run after prepare('can'). The caller restores both boards."""
     if type(seconds) is not int or not 1 <= seconds <= 600:
         raise ValueError("CAN 压测时长须为 1 到 600 的整数秒")
@@ -72,14 +130,19 @@ def run_can_load(rig, seconds=10):
     max_delay = max_write = 0.0
     missed = None
     end = None
+    boost_info = {"precise_host": precise_host}
+    boost_state = None
     start = time.perf_counter()
     try:
+        if precise_host:
+            info, boost_state = _boost_host_priority()
+            boost_info.update(info)
         # Offset B by half a period. Never replay missed slots in a burst.
         for slot in range(count * 2):
             index, side = divmod(slot, 2)
             deadline = start + slot * 0.005
             frame = _frame(side, index)
-            _until(rig.ports, traffic, deadline)
+            _until(rig.ports, traffic, deadline, precise=precise_host)
             here, other = traffic[side], traffic[1-side]
             if max(here.sent - here.receipts, here.sent - other.received) >= 100:
                 raise RuntimeError(f"{'AB'[side]} 已积压 100 帧，停止发送")
@@ -96,11 +159,11 @@ def run_can_load(rig, seconds=10):
                 missed = slot
                 break
         if missed is None:
-            _until(rig.ports, traffic, start + seconds)
+            _until(rig.ports, traffic, start + seconds, precise=precise_host)
         end = time.perf_counter()
-        _until(rig.ports, traffic, end + 0.4)
+        _until(rig.ports, traffic, end + 0.4, precise=precise_host)
         after = rig.counters()
-        _until(rig.ports, traffic, time.perf_counter() + 0.1)
+        _until(rig.ports, traffic, time.perf_counter() + 0.1, precise=precise_host)
         changes = {label: H.can_stats_delta(a, b).named
                    for label, a, b in zip("AB", before, after)}
         rig.log.info("CAN 控制器统计增量", **changes)
@@ -117,6 +180,9 @@ def run_can_load(rig, seconds=10):
         rig.log.info("CAN 双向负载主机发送窗口", target_seconds=seconds,
                      elapsed_ms=round(elapsed * 1000, 3), missed_slot=missed,
                      max_delay_ms=round(max_delay * 1000, 3), max_write_ms=round(max_write * 1000, 3),
+                     **boost_info,
                      **{label: dict(vars(t), host_fps=round(t.sent / elapsed, 3) if elapsed else None)
                         for label, t in zip("AB", traffic)})
+        if boost_state is not None:
+            _restore_host_priority(boost_state)
     rig.log.pass_("M06 每端每 10 ms 一帧", bit_s=500000, frames_per_side=count)

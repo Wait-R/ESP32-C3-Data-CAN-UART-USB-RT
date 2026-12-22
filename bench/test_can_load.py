@@ -70,6 +70,19 @@ class LoadTests(unittest.TestCase):
         self.assertEqual((self.a.stats[0], self.b.stats[0]), (34, 33))
         self.assertEqual(self.rig.log.records[-1].fields["missed_slot"], 1)
 
+    def test_precise_host_spins_without_changing_the_5ms_limit(self):
+        with patch.object(L, "_boost_host_priority", return_value=({}, None)), \
+                patch.object(L, "_spin_until", wraps=L._spin_until) as spin:
+            L.run_can_load(self.rig, 1, precise_host=True)
+        self.assertGreater(spin.call_count, 0)
+        host = self.rig.log.records[-2]
+        self.assertEqual(host.fields["missed_slot"], None)
+        self.assertTrue(host.fields["precise_host"])
+        self.assertEqual((self.a.stats[0], self.b.stats[0]), (133, 133))
+        for label in "AB":
+            self.assertEqual(host.fields[label]["sent"], 100)
+            self.assertEqual(host.fields[label]["received"], 100)
+
     def test_slow_write_is_not_replayed(self):
         original = self.a.can
 
