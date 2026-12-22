@@ -17,6 +17,12 @@ function Assert-C3LocalExit([string]$step) {
     if ($LASTEXITCODE -ne 0) { throw "$step failed with exit code $LASTEXITCODE" }
 }
 function Initialize-C3NativeEnvironment {
+    # Keep native linker temporary files inside the ignored local cache. On some
+    # hosts the default user TEMP directory cannot be used by the MinGW linker.
+    $nativeTmp = "$cache/tmp"
+    New-Item -ItemType Directory -Path $nativeTmp -Force | Out-Null
+    $env:TEMP = $nativeTmp
+    $env:TMP = $nativeTmp
     $env:PATH = "$cache/tools/bin;$env:PATH"
     $env:CARGO_HOME = "$cache/cargo"
     $env:CARGO_TARGET_DIR = "$cache/target"
@@ -57,6 +63,9 @@ function New-C3LocalRelease([string]$dir) {
     $sums | Set-Content -LiteralPath "$dir/SHA256SUMS.txt" -Encoding ascii
     $exe = "$dir/$base-Portable-WebView2/C3Link.exe"
     if ((Get-Item $exe).VersionInfo.ProductVersion -ne $version) { throw 'Portable EXE version mismatch' }
+    # Check the firmware bytes in build/dist/ZIPs, then write the offline release
+    # record before publishing the pointer to this directory.
+    & "$root/release-consistency.ps1" -ReleaseDir $dir
     # Publish the pointer only after all jobs and hash checks have succeeded.
     [ordered]@{
         version = $version
@@ -70,7 +79,7 @@ function New-C3LocalRelease([string]$dir) {
 $old = @{}
 foreach ($k in 'PATH','IDF_PATH','IDF_TOOLS_PATH','IDF_PYTHON_ENV_PATH','ESP_IDF_VERSION',
     'PYTHONUTF8','IDF_PYTHON_CHECK_CONSTRAINTS','ESP_ROM_ELF_DIR','CARGO_HOME','CARGO_TARGET_DIR','CARGO_NET_OFFLINE',
-    'npm_config_offline','C3_EXPECT_FW','C3_NODES') {
+    'npm_config_offline','C3_EXPECT_FW','C3_NODES','TEMP','TMP') {
     $old[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
 }
 Push-Location $root
@@ -78,6 +87,7 @@ try {
     $env:PYTHONUTF8 = '1'
     & ./device/tests/run.ps1
     & ./device/tests/bundle_test.ps1
+    & ./device/tests/release_consistency_test.ps1
     python -B -m unittest discover -s bench
     Assert-C3LocalExit 'Python'
     python -B bench/interop.py .build/nodes.exe

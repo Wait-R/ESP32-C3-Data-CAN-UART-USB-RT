@@ -115,7 +115,7 @@ static void snapshot(uint8_t *p)
     wr16(p + 14, g.temp);
     wr16(p + 16, g.stats.peak);
     p[18] = 0x22;
-    p[19] = 0;
+    p[19] = 1;
     wr32(p + 20, g.history.seconds + age(g.history.second_at) / 1000);
     wr32(p + 24, g.rx);
     wr32(p + 28, g.tx);

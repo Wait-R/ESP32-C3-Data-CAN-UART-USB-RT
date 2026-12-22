@@ -16,7 +16,7 @@ function node(label: string, usbEnd: boolean) {
     alarm: false,
     password: false,
     uptime: 0,
-    fw: '2.2.0',
+    fw: '2.2.1',
     binding: 1,
     rx: 0,
     tx: 0,

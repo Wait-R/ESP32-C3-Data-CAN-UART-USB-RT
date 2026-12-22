@@ -165,7 +165,7 @@ try {
   assert.equal(await page.evaluate(() => window.writes), 0)
   console.log('PASS native USB fragmented passive CAN, raw RX counted once, no probe or TX')
   await page.evaluate(()=>{window.legacy=true})
-  await assert.rejects(call('enter',a),/2\.2\.0/)
+  await assert.rejects(call('enter',a),/2\.2\.1/)
   assert.equal((await call('state',a)).requiresConfig,true)
   assert.deepEqual(await page.evaluate(()=>window.kinds),[1,2])
   console.log('PASS older READ version refuses further configuration and polls')

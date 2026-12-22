@@ -49,7 +49,7 @@ export function historyBlock(s: Session, target: number) {
       s.status.pairing || s.remote.pairing || s.status.radio?.pending || s.remote.radio?.pending))
     return '两端稳定配对并同步后可读取对端记录'
   if (!hasHistory(s.status.fw) || (target && !hasHistory(s.remote?.fw)))
-    return '历史诊断请使用配套的 2.2.0 固件，读取对端需两台均升级'
+    return '历史诊断请使用配套的 2.2.1 固件，读取对端需两台均升级'
   return ''
 }
 

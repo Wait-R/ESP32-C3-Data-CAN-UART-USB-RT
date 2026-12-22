@@ -295,7 +295,7 @@ async function read(s: Session) {
     pauseRelated(s, local.status, local.config, peer?.status)
     if (!supportsManagement(local.status.fw) || (peer && !supportsManagement(peer.status.fw))) {
       invalidate(s)
-      throw Error('管理协议不兼容，请等待 60 秒让设备退出配置，再将两端固件升级至 2.2.0 或更高的 2.x 版本')
+      throw Error('管理协议不兼容，请等待 60 秒让设备退出配置，再将两端固件升级至 2.2.1 或更高的 2.x 版本')
     }
     if (peer && (local.status.peer !== peer.status.mac || peer.status.peer !== local.status.mac)) {
       invalidate(s)
