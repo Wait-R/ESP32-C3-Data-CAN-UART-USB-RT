@@ -1,6 +1,7 @@
 """M06 双向负载。时间戳来自主机，不能用来测量总线上的帧间隔。"""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from can_config import switch
 import struct
 import time
 
@@ -64,7 +65,7 @@ def run_can_load(rig, seconds=10):
     if type(seconds) is not int or not 1 <= seconds <= 600:
         raise ValueError("CAN 压测时长须为 1 到 600 的整数秒")
     for i in (0, 1):
-        rig.apply(i, replace(rig.current[i], mode=6, can=500000, listen=0))
+        switch(rig, i, mode=6, can=500000, listen=0)
     before = rig.counters()
     count = seconds * 100
     traffic = [_Traffic(), _Traffic()]

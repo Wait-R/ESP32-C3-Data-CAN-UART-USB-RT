@@ -66,6 +66,20 @@ class StationTests(unittest.TestCase):
             S.main(["can"])
         self.connect.assert_not_called()
 
+    def test_config_station_report_and_cycle_validation(self):
+        for board in (self.a, self.b):
+            board.firmware = (0x22, 1)
+            board.preset(can=500000)
+        with patch("builtins.input", side_effect=["1", "2", "101"]):
+            self.assertEqual(S.main(["can-config"]), 2)
+        self.connect.assert_not_called()
+        with patch("builtins.input", side_effect=["1", "2", "1", "OK"]):
+            self.assertEqual(S.main(["can-config"]), 0)
+        report = self.report()
+        self.assertEqual(report["records"][-1]["name"], "can-config")
+        self.assertEqual(report["summary"]["FAIL"], 0)
+        self.assertEqual(len([r for r in report["records"] if r["name"] == "结束快照"]), 2)
+
     def test_interactive_check_uses_chosen_order_and_no_apply(self):
         self.inventory.return_value.reverse()
         with patch("builtins.input", side_effect=["2", "1", "OK"]):

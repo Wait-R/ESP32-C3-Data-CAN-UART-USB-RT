@@ -45,6 +45,7 @@ class Board:
         self.commands = []
         self.applies = []
         self.started = []
+        self.managing = False
         self.stats = [33] * 16  # Historical counters intentionally nonzero.
         self.payload_bytes = 0
         self.freeze = self.lost_reply = self.unplug = False
@@ -95,7 +96,7 @@ class Board:
                 # A two-node listen-only bus has no ACK source. The sender
                 # fails and its error flag corrupts the frame for the listener.
                 self.other.stats[8] += 1
-            else:
+            elif not self.other.managing:
                 self.other.stats[3] += 1
                 self.other.rx += H.encode_frame(33, 0, f.body)
         self.rx += H.encode_frame(34, f.seq, bytes([status]))
@@ -136,6 +137,7 @@ class Board:
         if op == 1:
             if f.body != H.GATE:
                 raise AssertionError("bad gate")
+            self.managing = True
         elif op == 2:
             result = self.snapshot()
             if self.active.mode == self.other.active.mode == 3:
@@ -152,6 +154,7 @@ class Board:
                 self.lost_reply = False
                 return len(raw)
         elif op == 4:
+            self.managing = False
             if not self.freeze or self.cfg.mode != 3:
                 self.active = self.cfg
             if self.other.active.mode == 3 and not self.other.freeze:

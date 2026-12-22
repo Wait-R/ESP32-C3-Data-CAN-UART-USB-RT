@@ -11,7 +11,7 @@ import time
 
 import hwlib as H
 
-SUITES = ("check", "can", "can-load", "uart", "uart-load", "radio", "radio-load")
+SUITES = ("check", "can", "can-config", "can-load", "uart", "uart-load", "radio", "radio-load")
 
 
 class CheckFailed(RuntimeError):
@@ -96,6 +96,7 @@ class Rig:
     """索引 0/1 是命令行明确指定的 A/B。每次运行只使用本次采集的配置。"""
 
     session = staticmethod(session)
+    check = staticmethod(check)
 
     def __init__(self, ports, macs, log):
         self.ports = ports
@@ -199,7 +200,7 @@ class Rig:
         if self.log.json_path is not None:
             self.log.save_json()
 
-    def apply(self, i, cfg, peer=None):
+    def apply(self, i, cfg, peer=None, *, force=False):
         indices = (i,) if peer is None else (i, 1-i)
         desired = (cfg,) if peer is None else (cfg, peer)
         if peer is not None:
@@ -211,7 +212,7 @@ class Rig:
             for j, s, c in zip(indices, before, desired):
                 check(self.current[j] == s.cfg, "外部配置已变化，停止测试")
                 check(c.enc == s.cfg.enc, "台架不更改加密开关")
-                if c != s.cfg:
+                if c != s.cfg or force:
                     changed.append((j, c))
             if changed:
                 # A timeout does not guarantee that the APPLY did not persist.
@@ -258,11 +259,14 @@ class Rig:
                 errors.append(f"{'AB'[i]} {action}失败，{exc}")
         check(not errors, " / ".join(errors))
 
-    def run(self, suite, seconds=10):
+    def run(self, suite, seconds=10, *, cycles=10):
         check(suite in SUITES, "未知测试项目")
         self.prepare(suite.removesuffix("-load"))
         try:
-            if suite == "can-load":
+            if suite == "can-config":
+                from can_config import run_can_config
+                run_can_config(self, cycles)
+            elif suite == "can-load":
                 from can_load import run_can_load
                 run_can_load(self, seconds)
             elif suite in ("uart-load", "radio-load"):
@@ -270,12 +274,19 @@ class Rig:
                 run_stream_load(self, seconds, wireless=suite == "radio-load")
             elif suite != "check":
                 {"can": self.can_matrix, "radio": self.radio_matrix, "uart": self.uart_matrix}[suite]()
+            if suite in ("can", "can-config", "can-load"):
+                pre_restore = self.counters()
+                switched = any((c.can, c.listen) != (s.cfg.can, s.cfg.listen)
+                               for c, s in zip(self.current, self.baseline))
         except (Exception, KeyboardInterrupt) as exc:
             self.log.fail("业务测试中断", error=f"{type(exc).__name__} {exc}")
             raise
         finally:
             if suite != "check":
                 self.restore()
+        if suite in ("can", "can-config", "can-load"):
+            from can_config import check_transition
+            check_transition(self, pre_restore, "恢复原始配置", switched)
         self.log.pass_(suite)
 
     def counters(self):
@@ -331,9 +342,10 @@ class Rig:
               "对端 CAN 帧缺失、重复、乱序、序号或内容不符")
 
     def can_matrix(self):
+        from can_config import switch
         for rate in H.CAN_RATES:
             for i in (0, 1):
-                self.apply(i, replace(self.current[i], can=rate, listen=0))
+                switch(self, i, can=rate, listen=0)
             before = self.counters()
             self.can_send(0, [H.CanFrame(0x123, bytes(range(8)))])
             self.can_send(1, [H.CanFrame(0x1ABCDE, bytes(reversed(range(8))), ext=True)])
@@ -341,7 +353,7 @@ class Rig:
             self.log.pass_("CAN 双向标准帧与扩展帧", bit_s=rate)
 
         for i in (0, 1):
-            self.apply(i, replace(self.current[i], can=500000))
+            switch(self, i, can=500000)
         self.stats_burst()
         before = self.counters()
         for ext, ident, n in ((False, 0x111, 0), (False, 0x222, 4), (False, 2047, 8),
@@ -371,7 +383,7 @@ class Rig:
         self.compare_stats(before, [dict(invalid=len(malformed))] * 2)
         self.log.pass_("两端各六类非法输入")
 
-        self.apply(1, replace(self.current[1], listen=1))
+        switch(self, 1, listen=1)
         before = self.counters()
         self.can_send(1, [H.CanFrame(0x5A5, b"reject")], status=2)
         for i in range(5):
@@ -486,10 +498,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=SUITES)
     parser.add_argument("--seconds", type=int, help="仅用于 -load，1 至 600 秒，默认 10")
+    parser.add_argument("--cycles", type=int, help="仅用于 can-config，重复 1 至 100 轮，默认 10")
     parser.add_argument("--mac-a", required=True, type=normalize_mac)
     parser.add_argument("--mac-b", required=True, type=normalize_mac)
     parser.add_argument("--report", type=Path, help="可选的本地 JSON 验收报告")
     args = parser.parse_args(argv)
+    if args.cycles is not None and (args.suite != "can-config" or not 1 <= args.cycles <= 100):
+        parser.error("--cycles 仅适用于 can-config，范围 1 至 100")
     if args.seconds is not None and (not args.suite.endswith("-load") or not 1 <= args.seconds <= 600):
         parser.error("--seconds 仅适用于 -load 项目，请填 1 至 600 的整数")
     if args.report and (args.report.suffix.lower() != ".json" or args.report.exists()):
@@ -502,7 +517,11 @@ def main(argv=None):
                  seconds=(args.seconds or 10) if args.suite.endswith("-load") else None)
         try:
             with connect(macs) as ports:
-                Rig(ports, macs, log).run(args.suite, args.seconds or 10)
+                rig = Rig(ports, macs, log)
+                if args.suite == "can-config":
+                    rig.run(args.suite, cycles=args.cycles or 10)
+                else:
+                    rig.run(args.suite, args.seconds or 10)
         except (Exception, KeyboardInterrupt) as exc:
             log.fail(args.suite, error=f"{type(exc).__name__} {exc}")
             return 1

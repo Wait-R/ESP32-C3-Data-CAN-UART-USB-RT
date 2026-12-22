@@ -12,6 +12,7 @@ WHEEL = HERE / "wheels" / "pyserial-3.5-py2.py3-none-any.whl"
 WIRING = {
     "check": "两板分别接原生 USB 和天线，无需信号线。确认两端已设为 M06。",
     "can": "仅 CAN_H 对 CAN_H、CAN_L 对 CAN_L、GND 对 GND。各有 120 Ω 终端，断开 UART。",
+    "can-config": "两端 2.2.1，M06 500 kbit/s 正常收发。仅接 H 对 H、L 对 L 和 GND，各有 120 Ω 终端。断开 UART。",
     "uart": "仅 A 板 TX 接本板 RX、B 板 TX 接本板 RX。两板之间不连线。",
     "radio": "仅 B 板 TX 接本板 RX，A 不接跳线，两板之间不连线。要求两端固件 2.2.x 且已互绑。",
 }
@@ -84,6 +85,12 @@ def interactive(suite):
         pair.append(choices[int(index) - 1])
     R.devices_for(pair, devices)
     options = ["--mac-a", pair[0], "--mac-b", pair[1]]
+    if suite == "can-config":
+        cycles = input("每端读取及同值保存轮数，1 至 100，回车默认 10  ").strip() or "10"
+        if not cycles.isdecimal() or not 1 <= int(cycles) <= 100:
+            print("轮数无效")
+            return 2
+        options.extend(["--cycles", cycles])
     if suite.endswith("-load"):
         seconds = input("每轮持续秒数，1 至 600，回车默认 10  ").strip() or "10"
         if not seconds.isdecimal() or not 1 <= int(seconds) <= 600:
@@ -105,6 +112,7 @@ def main(argv):
         print("C3Link 双板验收  |  首次使用请在 PowerShell 执行 .\\bench\\start.cmd setup")
         print("selftest  离线自检    list  枚举 USB    check  双板预检")
         print("can / uart / radio  基础测试    can-load / uart-load / radio-load  持续测试")
+        print("can-config  本机配置、暂停隔离、参数切换与恢复")
         argv = [input("按 WINDOWS.md 接线后输入一个项目名，留空退出  ").strip()]
         if not argv[0]:
             return 0
