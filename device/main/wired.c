@@ -5,8 +5,9 @@
  * 引脚：UART1 TX=GPIO5、RX=GPIO4；CAN TX=GPIO7、RX=GPIO6；USB 使用芯片
  * 内置 Serial/JTAG。UART1 只安装 8 KB 接收缓冲和事件队列（发送缓冲为 0），
  * 尚未进入 FIFO 的字节由核心输出队列保存，避免驱动层与核心队列重复缓存。
- * CAN 接收中断只把帧送入 48 槽队列，CAN 发送通过 transmitting 保证同时
- * 只有一帧在途。USB 连接状态在此做 40 ms 去抖后通知核心。
+ * CAN 接收中断只把带接收许可代次的帧送入 48 槽队列；许可关闭时仍取走
+ * 硬件帧但不交给核心。CAN 发送通过 transmitting 保证同时只有一帧在途。
+ * USB 连接状态在此做 40 ms 去抖后通知核心。
  */
 #ifndef C3_WIRED_TEST
 #include "platform.h"
@@ -128,9 +129,11 @@ static void report_bus(uint32_t now)
 /**
  * @brief TWAI 接收中断回调。
  *
- * 立即从节点取出一帧并转换为 C3Can。拒绝 DLC>8、CAN FD 帧（fdf）及驱动
- * 读取失败的帧并计入 bus_drops。接收队列满时丢弃最旧一帧再放入新帧，
- * 同时累计丢弃数。返回是否有更高优先级任务被唤醒。
+ * 回调 cookie 与当前节点代次不符时直接忽略。立即取走节点中的一帧，
+ * 并随帧保存当前接收许可代次。许可关闭（偶数代次）时取走硬件帧但不计
+ * 丢弃；许可有效时拒绝 DLC>8、CAN FD 帧（fdf）及驱动读取失败的帧并
+ * 计入 bus_drops。接收队列满时丢弃最旧一帧再放入新帧，同时累计丢弃数。
+ * 返回是否有更高优先级任务被唤醒。
  */
 static bool IRAM_ATTR rx_done(twai_node_handle_t node, const twai_rx_done_event_data_t *event, void *ctx)
 {
@@ -163,7 +166,8 @@ static bool IRAM_ATTR rx_done(twai_node_handle_t node, const twai_rx_done_event_
 /**
  * @brief TWAI 发送完成中断回调。
  *
- * 仅发布完成状态。主任务消费后才允许提交下一帧，避免覆盖在途序号。
+ * 回调 cookie 与当前节点代次不符时直接忽略。仅发布成功或失败状态，
+ * 主任务消费后才允许提交下一帧，避免覆盖在途序号。
  */
 static bool IRAM_ATTR tx_done(twai_node_handle_t node, const twai_tx_done_event_data_t *event, void *ctx)
 {
@@ -190,6 +194,10 @@ static void recessive(void)
 
 /**
  * @brief 停止并删除当前 TWAI 节点，清空接收队列。
+ *
+ * 无论节点是否存在，都先关闭接收许可，使已入队但未被取走的帧不再交付
+ * 核心，并清空接收队列。删除后使旧回调失效，上报已收到的状态，再把 TX
+ * 引脚释放为隐性总线；仍有在途发送时按失败完成该票据。
  *
  * Bus-Off 期间 disable 可能返回已停用。若恢复中断恰好在删除前到达，
  * 需再次停用刚恢复的节点。删除节点可避免重新使能时恢复旧发送。
@@ -275,8 +283,10 @@ static bool set_bus_timing(void)
  * @brief 创建、配置并使能一个 TWAI 节点。
  *
  * M06 单次发送，避免缺少 ACK 时旧报文持续占用总线。无线桥接沿用硬件重试。
- * 监听模式不接管 TX 引脚（由 recessive() 保持隐性）。任何一步失败都会
- * 调用 stop_bus() 清理并返回 false。
+ * 监听模式不接管 TX 引脚（由 recessive() 保持隐性）。创建节点失败时
+ * 保持 TX 隐性并记 CAN_START_ERROR；后续位时序、回调注册或使能失败则
+ * 先 stop_bus() 清理，再记 CAN_START_ERROR。成功使能后恢复接收许可，
+ * 实际是否接收仍取决于暂停状态。
  * @param now 当前毫秒时间戳，用于记录启动与状态轮询时刻。
  */
 static bool start_bus(uint32_t now)
@@ -318,7 +328,8 @@ static bool start_bus(uint32_t now)
  *
  * 仅在节点已启动、非监听模式、CAN 未暂停且没有在途发送时接受。驱动在
  * 发送完成中断前借用 twai_frame_t 和 payload 缓冲区，因此使用静态变量
- * 保存当前帧，并用 transmitting 防止覆盖。发送提交失败立即释放该标志。
+ * 保存当前帧，并用 transmitting 防止覆盖。处于 Bus-Off 或恢复期间，
+ * 或帧的 DLC>8 时也拒绝。发送提交失败立即释放该标志。
  * @return 驱动接受发送请求返回 true。
  */
 bool wired_can(const C3Can *f)
@@ -348,8 +359,8 @@ bool wired_can(const C3Can *f)
  *
  * 每次调用先上报中断错误及丢弃计数。普通本机配置可保留空闲节点。
  * 非暂停状态下节点不存在时每 250 ms 尝试重建一次。运行中每 250 ms 检查
- * 是否需要发起恢复，恢复期间由状态回调通知完成。
- * 每次最多从接收队列取 32 帧送入 c3_can()，避免单次轮询占用过久。
+ * 是否需要发起恢复，恢复结果由状态回调通知。每次最多从接收队列取
+ * 32 帧，只把接收许可代次仍有效的帧送入 c3_can()，避免单次轮询占用过久。
  */
 static void poll_bus(uint32_t now)
 {
@@ -412,10 +423,13 @@ void wired_init(void)
  * @brief 应用新的有线接口配置。
  *
  * 先校验数据位和校验位，配置 UART1 的波特率、数据位、校验、停止位，并将
- * 接收阈值设为 64 字节、接收超时设为 2 个符号。保留参数相同的空闲节点，
- * 仅在需要且核心未暂停时启动 CAN。若核心正处于过温/对端过温等
- * 暂停状态，则只记录配置并保持节点停止，待恢复后由 poll_bus() 按需重建。
- * @return UART 配置成功时返回 true。CAN 创建失败单独记事件，由 poll_bus 重试。
+ * 接收阈值设为 64 字节、接收超时设为 2 个符号。随后同步已有 CAN 节点：
+ * 模式（含 M04 的 USB 入口角色）、速率和监听模式都相同才保留并尝试恢复
+ * 接收许可，否则停止节点。本函数不因暂停停止同参数节点；核心暂停期间，
+ * 仅普通本机配置且未在发送时可由 poll_bus() 保留该节点。最后记录新配置，
+ * 若当前路径需要 CAN、核心未暂停且没有节点，立即尝试启动。CAN 创建失败
+ * 单独记事件，由 poll_bus() 每 250 ms 重试；是否真正暂停以核心状态为准。
+ * @return UART 配置成功时返回 true，不表示 CAN 节点当前已启动。
  */
 bool wired_apply(const C3Config *cfg)
 {
@@ -447,8 +461,8 @@ bool wired_apply(const C3Config *cfg)
  * @brief 非阻塞写出一段业务或管理数据。
  *
  * UART1 通过 uart_tx_chars() 最多写入 FIFO 可容纳的字节数；USB 仅在主机
- * 已连接时调用 usb_serial_jtag_write_bytes() 非阻塞写入。配置模式下不把
- * 写入计为业务负载（防止随后 flush 重置管理应答使用的硬件缓冲）。
+ * 已连接时调用 usb_serial_jtag_write_bytes() 非阻塞写入。核心暂停时不把
+ * 写入计为业务负载，防止随后 flush 重置管理应答等仍需保留的硬件缓冲。
  * @return 实际写入的字节数，0 表示端口不可写或已满。
  */
 size_t wired_write(unsigned port, const uint8_t *data, size_t size)
@@ -471,12 +485,14 @@ size_t wired_write(unsigned port, const uint8_t *data, size_t size)
 /**
  * @brief 清空有线端口的在途数据。
  *
- * 禁止 CAN 业务入队。仅保留普通本机配置时没有在途发送的节点。
- * 把 last_start 回拨 250 ms，使下一次 poll_bus() 若路径
- * 仍需要 CAN 时可立即重建。清空 UART1 接收 FIFO 和事件队列；只有上次
- * 写出过业务数据时才复位 UART TX FIFO。USB 先尝试不等待地确认发送完成：
+ * 先关闭 CAN 接收许可、清空接收队列并上报已收到的状态。仅普通本机配置
+ * 保持节点且没有在途发送时保留该节点；其他情况或有在途发送时停止并删除
+ * 节点。把 last_start 回拨 250 ms，使下一次 poll_bus() 若路径仍需要 CAN
+ * 时可立即重建。清空 UART1 接收 FIFO 和事件队列；只有上次在非暂停期写
+ * 出过业务数据时才复位 UART TX FIFO。USB 先尝试不等待地确认发送完成：
  * 若仍有在途数据则卸载并重新安装软件驱动环形缓冲（不卸载 USB 外设）；
- * 否则排空接收环形缓冲。最后清除业务负载标志。
+ * 否则有界排空接收环形缓冲。最后清除业务负载标志。保留的节点已停止接收，
+ * 由后续 wired_resume_can() 在允许时重新开启。
  */
 void wired_flush(void)
 {

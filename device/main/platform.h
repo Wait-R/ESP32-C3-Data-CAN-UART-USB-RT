@@ -46,8 +46,8 @@ void wired_init(void);
 /** @brief 轮询 USB 连接状态、UART 事件、UART/USB 输入和 CAN 接收队列。 */
 void wired_poll(void);
 /**
- * @brief 应用 UART1 参数并按需启停 CAN 节点。
- * @return 配置成功或当前无须启动 CAN 时返回 true。
+ * @brief 应用 UART1 参数并同步 CAN 节点是否保留，必要时启动新节点。
+ * @return UART 配置成功时返回 true，不表示 CAN 已启动；启动失败由轮询重试。
  */
 bool wired_apply(const C3Config *cfg);
 /**
@@ -57,7 +57,9 @@ bool wired_apply(const C3Config *cfg);
 size_t wired_write(unsigned port, const uint8_t *data, size_t len);
 /** @brief 提交一帧 CAN 报文（驱动借用缓冲区直到发送完成中断）。 */
 bool wired_can(const C3Can *frame);
-/** @brief 隔离 CAN 收发并清空 UART/USB 业务。普通配置可保留无在途发送的节点。 */
+/** @brief 关闭 CAN 接收许可并清空 UART/USB 业务；仅普通本机配置且无在途发送时保留空闲节点。 */
 void wired_flush(void);
+/** @brief 按目标配置保留或停止已有 CAN 节点；参数相同时尝试恢复接收许可。 */
 void wired_sync_can(const C3Config *target);
+/** @brief 返回控制器当前运行配置；节点未启动时返回 NULL。 */
 const C3Config *wired_can_runtime(void);

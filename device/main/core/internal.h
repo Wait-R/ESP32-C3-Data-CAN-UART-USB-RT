@@ -143,9 +143,10 @@ typedef struct {
 /**
  * @brief 单个输入端口（UART1/USB）的管理帧/透明流共用解析缓存。
  *
- * n 是当前候选帧的物理字节数；超过 C3_MTU 的合法管理帧由 parse() 拒绝，
- * 最长有效候选帧为 1024 + 18 字节。stamp 为最后一个字节的时间，用于 90 ms
- * 中断超时回退。7 位 UART 模式下缓存的是二次编码后的字节。
+ * n 是当前候选帧的物理字节数。parse() 用 160 字节临时缓冲解码七位数据，
+ * 要求帧长不超过 1024 字节、七位解码后的整帧不超过 160 字节；stamp 为最后
+ * 一个字节的时间，用于 90 ms 超时回退。七位 UART 模式下缓存的是二次编码
+ * 后的字节，失败时回退单位仍是一个物理字节。
  */
 typedef struct {
     uint8_t data[1042];
@@ -157,8 +158,9 @@ typedef struct {
  *
  * version 固定为 0x324c3343（小端字节 "C3L2"）；crc 覆盖结构体此前所有
  * 字节。bound 为 true 时 peer/lmk 有效；locked 为 true 时 hash 为
- * SHA-256(salt || 口令) 的摘要。配对试连期间内存中的 g.nv 可能临时改变，
- * 但 flash 中仍保留旧记录，直到双向同步成功才提交。
+ * SHA-256(salt || 口令) 的摘要。配对试连或双端配置变更期间，候选 Settings
+ * 会先由 change.c 的 ChangeRecord 保护并写入 NVS；确认后才激活，失败或
+ * 中止时依据其中的 before 快照回滚。
  */
 typedef struct {
     uint32_t version;
@@ -194,9 +196,9 @@ typedef struct {
  *
  * 握手使用 P-256 ECDH，并把双方地址、随机挑战按发起方/响应方固定顺序
  * 摘要：输入后追加 1 得到 16 字节 LMK，追加 2 得到 32 字节证明哈希。
- * 广播阶段收集最多 4 个候选；进入试连后先配置临时单播密钥，只有正常
- * 业务代号的收发同步成功后才把绑定写入 NVS，试连超时则用 previous
- * 恢复原配置。stage 取 0 或 INVITE～TRIAL_OK 的配对阶段值。
+ * 广播阶段收集最多 4 个候选；进入试连后先配置临时单播密钥，正常业务
+ * 代次双向同步成功后，才由 change_stage() 发起可回滚的绑定提交，候选
+ * 写入、确认和回滚由 change.c 管理。stage 取 0 或 INVITE～TRIAL_OK。
  */
 typedef struct {
     uint32_t since;      /**< 本次配对开始时间（毫秒）。 */
@@ -284,18 +286,21 @@ typedef struct {
         active_led;
     /**
      * 链路与协议标志：实际无线加密状态、无线发送在途、收到过业务序号、
-     * 对端处于配置模式、待发 ACK、待答 PONG、UART1 七位模式、代次切换围栏、
-     * 对端配置兼容。
+     * 对端处于配置模式、待发 ACK、收到 PROBE 后待发 PONG、UART1 七位模式、
+     * 代次切换围栏、对端配置兼容、非本地直通时与对端路由不一致。
      */
     bool running_enc, busy, got_seq, peer_host, ack, active_test, uart7, fence, compatible, route_mismatch;
-    /** 已应用的 M05/M06 仅本机管理。保存新配置时仍须按旧模式完成双端退出。 */
+    /**
+     * standalone 为已应用的 M05/M06 仅本机管理，保存新配置时仍须按旧模式完成双端退出。
+     * radio_on 表示射频已上电。
+     */
     bool standalone, radio_on;
     bool link_timed_out; /**< 仅本次启动中确实断线后才报告恢复。 */
     uint32_t radio_sleep_at; /**< 本地模式下发送最后几帧退出或配对同步心跳的截止时间。 */
     /**
-     * 链路代次与序号：本端代次、已见对端代次、下一个上行序号、
-     * 已接收的最近序号、最近无线提交时间、未使用保留字段、
-     * 最近提交帧的序号与类型、待确认序号。
+     * 链路代次与序号：本端代次、已见对端代次、下一个上行序号、最近交付
+     * 的 DATA 序号、最近一次无线提交时间、最近提交帧的序号（发送失败时
+     * 用于判断是否重发该 DATA）、最近收到 DATA 后待发送 ACK 的序号。
      */
     uint32_t epoch, seen, next_seq, last_seq, radio_at, sent_seq, ack_seq;
     uint32_t epoch_probe, epoch_echo, probe_at; /**< 代次验证挑战、待回显挑战、最近探测时间。 */
@@ -313,15 +318,15 @@ typedef struct {
     OutputCursor output, local_uart;
     Parser parser[2]; /**< 输入解析缓存：0=UART1，1=USB。 */
     /**
-     * 管理应答组装缓冲区（含 7 位编码膨胀）、待发远端配置请求
-     * （操作码+52 字节+事务号）、待发远端配置应答（操作码+结果码+快照或诊断页）。
+     * 管理应答整帧缓冲及七位编码余量、待发远端配置请求
+     * （操作码+52 字节配置+事务号）、待发远端配置应答（操作码+结果码+快照或诊断页）。
      */
     uint8_t answer[640], req[CFG + 5], reply[HISTORY_PAGE + 2];
-    /** 应答总字节数、已写出字节数、待发应答长度、待发请求长度、请求编号。 */
-    uint16_t binding; // Local generation of the peer identified by READ.
+    /** 应答总字节数、已写出字节数、待发应答长度、待发请求长度、待发请求的本地编号。 */
+    uint16_t binding; /**< 本机绑定代次，用于校验针对当前绑定对端的管理事务。 */
     uint16_t answer_n, offset, reply_n, req_n, req_id;
     uint8_t answer_port; /**< 管理应答写回的有线端口。 */
-    /** 远端请求最近重发时间、请求开始时间、本端 RPC 序号、对端请求编号、应答写超时起点、待答 PONG 序号。 */
+    /** 远端请求最近提交时间、请求开始时间、本端 RPC 序号、对端请求编号、最近安排应答的时间（写超时起点）、待发 PONG 序号。 */
     uint32_t req_at, req_start, rpc, reply_id, last_cmd, pong;
     TestState test;   /**< 链路测试状态。 */
     Pairing pair;     /**< 配对状态。 */

@@ -28,7 +28,8 @@ struct Call {
 
 struct Service {
     server: Arc<Server>,
-    // Calls are serialized to retain the order of operations on the device.
+    // Calls are handled one at a time so device operations stay ordered; a call
+    // that times out may still be running when the next call is accepted.
     pending: Option<(String, SyncSender<Value>)>,
 }
 

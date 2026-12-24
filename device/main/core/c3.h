@@ -74,7 +74,7 @@ typedef struct {
     bool (*load)(unsigned key, void *buf, size_t size);
     /** @brief 写入并提交持久化块；key 与读取相同。 */
     bool (*save)(unsigned key, const void *buf, size_t size);
-    /** @brief 应用有线接口配置（UART1 参数与 CAN 节点启停）。 */
+    /** @brief 应用 UART1 参数，并同步控制器以匹配配置及暂停状态。 */
     bool (*apply)(const C3Config *cfg);
     /** @brief 重新配置 ESP-NOW 对端；peer 为 NULL 时解除单播对端。 */
     bool (*radio)(const uint8_t *peer, const uint8_t *lmk, bool enc, unsigned rate);
@@ -182,7 +182,7 @@ void c3_temperature_fault(uint32_t now);
  */
 void c3_fault(unsigned drops, unsigned errors, uint32_t now);
 
-/** CAN 驱动按类别汇总中断，交给主循环记录。顺序对应事件 19～25。 */
+/** CAN 驱动按类别汇总中断，交给主循环记录；前 7 类依次对应事件 19～25，OTHER 记 IO_ERROR。 */
 typedef enum {
     C3_CAN_NO_ACK, C3_CAN_BIT_ERROR, C3_CAN_FRAME_ERROR, C3_CAN_BUS_OFF,
     C3_CAN_ARB_LOST, C3_CAN_START_ERROR, C3_CAN_TX_ERROR, C3_CAN_OTHER

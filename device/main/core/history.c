@@ -207,7 +207,7 @@ static uint8_t *reserve(unsigned kind, unsigned code)
     if (!h->ready)
         return NULL;
     if (h->used == HISTORY_DEPTH) {
-        // 先丢最早的低优先级记录。已尝试写入的条目保留原字节以供消歧。
+        // 先丢优先级最低的记录，同级取最早。已尝试写入的条目保留原字节以供消歧。
         unsigned victim = h->used;
         unsigned threshold = priority(kind, code) + 1;
         for (unsigned i = 0; i < h->used; ++i) {

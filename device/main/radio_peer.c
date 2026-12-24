@@ -9,8 +9,14 @@
 static esp_now_peer_info_t remote;
 /** @brief 是否已经注册单播对端。 */
 static bool bound;
+/** @brief 最近一次成功配置的档位；未绑定时由 radio_actual_rate() 返回 0。 */
 static unsigned actual;
 
+/**
+ * @brief 返回最近一次成功配置中驱动已接受的单播档位。
+ *
+ * 目标档位被驱动拒绝时会回退到均衡档（2）；未注册单播对端时返回 0。
+ */
 unsigned radio_actual_rate(void)
 {
     return bound ? actual : 0;
@@ -19,7 +25,8 @@ unsigned radio_actual_rate(void)
 /**
  * @brief 设置指定对端的 ESP-NOW 速率档位。
  * @param mac 对端 MAC。
- * @param rate 1=12 Mbps（11g），2=6 Mbps（11g），3=Long Range 250 kbps。
+ * @param rate 1=12 Mbps（11g），2=6 Mbps（11g），3=Long Range 250 kbps；
+ *             其他值按 6 Mbps（11g）配置。
  * @return 驱动接受该速率配置时返回 true。
  */
 bool radio_set_rate(const uint8_t *mac, unsigned rate)
@@ -72,8 +79,9 @@ static bool install_pmk(const esp_now_peer_info_t *peer)
  *
  * peer 为 NULL 时删除已注册的单播对端。peer 非空时拒绝组播 MAC 以及
  * enc=true 却没有密钥的调用。相同地址仅在加密状态或密钥变化时才调用
- * mod_peer 更新条目，否则仅调整速率；任何一步失败都回滚到原配置。速率
- * 设置失败会退回均衡档（2），两者都失败才报错。
+ * mod_peer 更新条目，否则仅调整速率；失败时会尝试回滚到原配置，恢复原 PMK
+ * 失败则提前返回。目标速率设置失败会退回均衡档（2），回退也失败则返回 false；
+ * 成功时记录驱动接受的档位。
  * @param peer 对端 6 字节 MAC，或 NULL。
  * @param lmk 16 字节 ESP-NOW 密钥。
  * @param enc 是否加密。

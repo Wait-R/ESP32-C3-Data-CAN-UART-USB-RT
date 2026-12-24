@@ -2,10 +2,11 @@
  * @file radio.c
  * @brief ESP-NOW 无线硬件适配层。
  *
- * 固定信道 6，使用 ESP-NOW v2 承载最多 C3_MTU 字节的帧。Wi-Fi 接收和发送
- * 回调运行在驱动任务/中断上下文，只把原始帧复制进 8 槽单生产者单消费者
- * 环形队列并通知主任务；所有核心状态修改都发生在主任务调用 radio_poll()
- * 时。广播地址只用于发现和配对握手，普通业务只发往绑定的单播对端。
+ * 固定信道 6，使用 ESP-NOW v2 承载最多 C3_MTU 字节的帧。ESP-NOW 接收和发送
+ * 回调运行在驱动任务/中断上下文，不直接进入核心状态机：接收回调把帧、来源
+ * 地址和 RSSI 复制进 8 槽单生产者单消费者环形队列，发送回调记录异步发送
+ * 状态，二者都通知主任务；主任务在 radio_poll() 中消费这些结果。广播地址
+ * 只用于发现、配对握手和变更确认，普通业务只发往绑定的单播对端。
  */
 #include "platform.h"
 
@@ -28,8 +29,13 @@ static const uint8_t all[ESP_NOW_ETH_ALEN] = {255, 255, 255, 255, 255, 255};
 static TaskHandle_t consumer;
 /** @brief 最近一次异步发送结果：0 未完成，1 成功，-1 失败。 */
 static atomic_int completion;
-/** @brief 环形队列单调计数：written 由 Wi-Fi 回调推进，taken 由主任务推进。 */
+/**
+ * @brief 环形队列的单调计数与溢出计数。
+ *
+ * written 由 Wi-Fi 回调推进，taken 由主任务推进；overflows 由回调累加、主任务清空。
+ */
 static atomic_uint written, taken, overflows;
+/** @brief Wi-Fi 是否已启动；now_started 同时标志本次上电已初始化 ESP-NOW 并注册回调。 */
 static bool wifi_started, now_started;
 /** @brief Wi-Fi 回调到主任务的接收帧队列（槽位由 written 发布）。 */
 static struct {
@@ -44,8 +50,8 @@ _Static_assert(C3_MTU <= ESP_NOW_MAX_DATA_LEN_V2, "Radio requires ESP-NOW v2");
 /**
  * @brief ESP-NOW 接收回调。
  *
- * 只校验基本长度/广播类型并复制帧，不进入核心状态机。广播标志以接收
- * 地址是否为全 FF 判断，并要求它与无线类型字节 data[3] 的高位一致：
+ * 只校验基本长度/广播类型并复制帧，不进入核心状态机。广播标志以目的地址
+ * 是否为全 FF 判断，并要求它与无线类型字节 data[3] 的高位一致：
  * 类型 >= 0x80（发现、配对和变更确认）必须广播，普通消息必须单播。队列满时丢弃
  * 新帧并累加 overflows，由主任务转成错误上报。
  */
@@ -56,7 +62,7 @@ static void received(const esp_now_recv_info_t *info, const uint8_t *data, int s
     }
     bool broadcast = !memcmp(info->des_addr, all, 6);
     if (broadcast != (data[3] >= 0x80)) {
-        return; // Broadcast is reserved for discovery and association.
+        return; // Broadcast is reserved for discovery, pairing and change confirmation.
     }
     unsigned pos = atomic_load_explicit(&written, memory_order_relaxed);
     if (pos - atomic_load_explicit(&taken, memory_order_acquire) == RX_SLOTS) {
@@ -87,8 +93,8 @@ static void sent(const esp_now_send_info_t *info, esp_now_send_status_t status)
 /**
  * @brief 在主任务中消费无线回调结果。
  *
- * 先处理发送完成状态和队列溢出计数，再按顺序把接收槽中的帧交给
- * c3_receive()。消费端用 acquire 读取 written、处理完后再用 release 更新
+ * 未上电时直接返回。先处理发送完成状态和队列溢出计数，再按顺序把接收槽中
+ * 的帧交给 c3_receive()。消费端用 acquire 读取 written、处理完后再用 release 更新
  * taken；生产端用 acquire 读取 taken、复制完成后用 release 更新 written。
  * 两组 acquire/release 配对保证槽位内容对对方可见，且槽位在核心处理完
  * 之前不会被回调复用。
@@ -115,7 +121,9 @@ void radio_poll(void)
 }
 
 /**
- * @brief 只初始化一次驱动和事件循环，待核心读取 NVS 后再决定是否启动 STA。
+ * @brief 初始化 Wi-Fi 驱动和事件循环并读取站点 MAC，不启动 STA。
+ *
+ * 配置不持久化 Wi-Fi 参数；待核心读取 NVS 后再由 radio_power() 决定是否上电。
  * @param mac 输出 6 字节站点 MAC。
  */
 void radio_init(uint8_t mac[6])
@@ -184,9 +192,9 @@ fail:
 /**
  * @brief 提交一帧 ESP-NOW 数据。
  *
- * 单播要求已配置对端；长度必须在 4～C3_MTU 之间；广播标志必须与类型字节
- * 的高位一致。返回 true 只表示驱动接受了发送请求，发送结果通过回调异步
- * 通知核心。
+ * 无线未上电时返回 false；单播还要求已配置对端。长度必须在 4～C3_MTU 之间，
+ * 广播标志必须与类型字节的高位一致。返回 true 只表示驱动接受了发送请求，
+ * 发送结果通过回调异步通知核心。
  */
 bool radio_send(const uint8_t *data, size_t size, bool broadcast)
 {

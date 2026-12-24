@@ -86,7 +86,7 @@ export function decodeHistory(bytes: Uint8Array, kind: HistoryKind, before = 0) 
     }
     if (crc(new Uint8Array(v.buffer, v.byteOffset, 28)) !== u32(28)) throw Error('历史记录校验失败')
     const stamp = { seq: u32(0), boot: u32(4), seconds: u32(8) }
-    // Skip torn records, so gaps are legal. Unsigned subtraction handles 1 -> UINT32_MAX.
+    // Allow gaps left by torn or dropped records. Unsigned subtraction handles 1 -> UINT32_MAX.
     if (!stamp.seq || (cursor && ((cursor - stamp.seq - 1) >>> 0) >= 0x7fffffff))
       throw Error('历史记录顺序异常')
     cursor = stamp.seq

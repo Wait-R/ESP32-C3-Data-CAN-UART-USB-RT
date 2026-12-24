@@ -19,7 +19,7 @@ bool change_pending(void)
     return g.change.phase == PREPARED || g.change.phase == DECIDED;
 }
 
-// Discard a previous result only for an explicit replacement, reset or unbind.
+// Clear the stored result for unbind/factory reset, or to undo a failed staging persist.
 bool change_reset(void)
 {
     if (g.change.phase) {
@@ -34,7 +34,7 @@ bool change_reset(void)
 
 // An ordinary transaction can move both participants to a radio-off
 // route. Keep a recovery path until the participant has seen COMMITTED.
-// A lost receipt must not strand a DECIDED coordinator after M05/M06 sleeps.
+// A lost receipt must not strand a COMMITTED coordinator after M05/M06 sleeps.
 static bool local_target(const ChangeRecord *r)
 {
     return r->kind == CHANGE_CONFIG && (r->next.cfg.mode == 5 || r->next.cfg.mode == 6);
@@ -79,8 +79,9 @@ bool change_stage(const Settings *before, const Settings *next, unsigned kind, b
         return false;
     g.change_send = g.change_ready = g.change_reply = false;
     g.change_start = g.now;
-    // Check the canonical write *before* advertising readiness. The old active
-    // configuration stays active for the RPC until the configuration session ends.
+    // Check the canonical write *before* advertising readiness. The old RAM
+    // configuration stays visible while the RPC is pending; activate() installs
+    // the next one and synchronizes CAN.
     if (!persist(&r.next)) {
         if (!change_reset()) {
             g.rollback_phase = ABORTED;
@@ -221,7 +222,7 @@ static void activate(void)
 // case retain the guarded candidate while returning service to the old peer.
 static void rollback(bool standby)
 {
-    // Block new decisions while only one of the two rollback writes has landed.
+    // Block new decisions until both rollback writes have landed.
     g.change_send = g.change_ready = false;
     g.rollback_phase = standby ? STANDBY : ABORTED;
     g.rollback_at = g.now + 500;
