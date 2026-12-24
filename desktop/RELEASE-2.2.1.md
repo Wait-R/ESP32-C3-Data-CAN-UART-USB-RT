@@ -2,6 +2,12 @@
 
 请把两块板固件和上位机配套更新至 2.2.1。本版是 2.2.0 的兼容版本统一发布，保持原有管理协议、配置字段和六分区布局；固件、桌面应用、安装包与下载文件名统一为 2.2.1，避免 2.2.0 修订构建与桌面版本混用。固件烧录方法见[烧录说明](../device/FLASH.md)，升级与兼容性确认见[快速开始](../docs/快速开始.md)。
 
+## GitHub Release
+
+2026-12-24 已发布 [C3Link v2.2.1 · GitHub Release](https://github.com/Wait-R/ESP32-C3-Data-CAN-UART-USB-RT/releases/tag/v2.2.1)。Release 页面直接提供 `C3Link_Firmware_2.2.1.zip`、`C3Link_2.2.1.zip`、`C3Link_2.2.1_x64-offline-setup.exe` 和 `C3Link_2.2.1_x64-WebView2.zip`，并附带 `SHA256SUMS.txt`、逐文件 `.sha256` 以及 `build-consistency.json` 与 `build-consistency.md`（发布页的 ASCII 附件名，对应构建目录中的两份构建一致性记录）；不要把 GitHub 自动生成的 “Source code (zip)” 当成固件包。
+
+本次重新发布构建于提交 `f79bc70cd8fd0fca0b2b8866715bb364b1dd045d23f1681f6c975ccd8118c9e0`（`gitDirty=false`），打包时间 `2026-12-24T11:01:50+08:00`，新本地目录为 `dist/C3Link-2.2.1-20261224-110010`。固件应用仍为 812,464 字节、SHA-256 `5483328ea32f31233a0fb421092eaf1783078fe3cba9d22c625562298190ebb4`，与阶段五实板回读的 2.2.1 镜像逐字节相同；安装器与便携包是本次重新生成的文件，摘要以 Release 附件和 `SHA256SUMS.txt` 为准。发布包内嵌文档是构建提交 `f79bc70` 时的快照；发布页与仓库 `main` 的[验证记录](../验证记录.md)另含阶段十发布与重新出包记录，不回写已构建包内的快照。完整验证结果和未覆盖边界以仓库记录为准。
+
 ## 升级与兼容性
 
 - **标准 2.2.0（含 2026-12-22 CAN 配置会话修订）或 2.1.0 → 2.2.1**：确认两块板分区相同后，可分别只写应用分区 `0x10000`（`write-flash 0x10000 c3link.bin`）。引导程序、分区表、原设置、绑定、配对和长期历史记录保留。

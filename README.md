@@ -4,6 +4,8 @@
 
 **当前版本**　[固件 2.2.1](device/FLASH.md) · [Windows 上位机 2.2.1](desktop/RELEASE-2.2.1.md) · [有线与无线协议](协议说明.md)
 
+**下载**　[GitHub Releases · C3Link v2.2.1](https://github.com/Wait-R/ESP32-C3-Data-CAN-UART-USB-RT/releases/tag/v2.2.1) 提供固件烧录包、组合包、离线安装程序和带固定 WebView2 的便携包；同页附 `SHA256SUMS.txt`、逐文件校验和与构建一致性记录。发布构建于 2026-12-24（源码提交 `f79bc70`），固件镜像与阶段五已实板回读的 2.2.1 镜像一致；校验记录与尚未覆盖的边界见[验证记录](验证记录.md)。
+
 **本轮升级**　两块板和上位机需配套使用 2.2.1。2.2.1 沿用 2.2.0/2.1.0 的标准分区、设置、绑定和历史布局：标准 2.2.0（含 2026-12-22 修订）或 2.1.0 可只写应用分区 `0x10000`；标准 2.0.x 首次升级时两端都要更新分区表和应用。查看[管理会话](desktop/SESSION-2.2.md)、[双端保存与恢复](device/TRANSACTION-2.2.md)、[历史故障恢复](device/RECOVERY-2.2.md)及[离线快照导出](desktop/DIAGNOSTICS-2.2.md)。
 
 **本机开发**　在根目录用 PowerShell 7 执行 `./build-local.ps1` 做软件检查，执行 `./build-local.ps1 -Task Release` 检查并出包。最后一次完整交付的目录和文件名见 `dist/latest.json`。详情见[本机开发和验证](docs/本机开发.md)。
