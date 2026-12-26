@@ -3,7 +3,7 @@
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import can_load as L
@@ -82,6 +82,73 @@ class LoadTests(unittest.TestCase):
         for label in "AB":
             self.assertEqual(host.fields[label]["sent"], 100)
             self.assertEqual(host.fields[label]["received"], 100)
+
+    def test_precise_priority_setup_precedes_slot_zero(self):
+        state = object()
+
+        def setup():
+            self.clock.sleep(0.006)
+            return {"high_priority_ok": True}, state
+
+        with patch.object(L, "_boost_host_priority", setup), \
+                patch.object(L, "_restore_host_priority", return_value=True) as restore:
+            L.run_can_load(self.rig, 1, precise_host=True)
+        restore.assert_called_once_with(state)
+        host = self.rig.log.records[-2].fields
+        self.assertTrue(host["high_priority_ok"])
+        self.assertTrue(host["priority_restore_ok"])
+        self.assertIsNone(host["missed_slot"])
+        self.assertEqual((host["elapsed_ms"], host["max_delay_ms"]), (1000, 0))
+        self.assertEqual((host["A"]["sent"], host["B"]["sent"]), (100, 100))
+
+    def test_precise_priority_restored_even_if_window_log_fails(self):
+        state = object()
+        log = self.rig.log.info
+
+        def fail_window(name, **fields):
+            if "elapsed_ms" in fields:
+                raise OSError("window log")
+            log(name, **fields)
+
+        with patch.object(L, "_boost_host_priority", return_value=({}, state)), \
+                patch.object(L, "_restore_host_priority", return_value=True) as restore, \
+                patch.object(self.rig.log, "info", fail_window), \
+                self.assertRaisesRegex(OSError, "window log"):
+            L.run_can_load(self.rig, 1, precise_host=True)
+        restore.assert_called_once_with(state)
+
+    def test_precise_slow_first_write_still_times_out_and_restores(self):
+        state = object()
+        original = self.a.can
+
+        def stall(frame):
+            original(frame)
+            self.clock.sleep(0.006)
+
+        with patch.object(L, "_boost_host_priority", return_value=({}, state)), \
+                patch.object(L, "_restore_host_priority", return_value=True) as restore, \
+                patch.object(self.a, "can", stall), \
+                self.assertRaisesRegex(RuntimeError, "调度超时"):
+            L.run_can_load(self.rig, 1, precise_host=True)
+        restore.assert_called_once_with(state)
+        self.assertEqual((self.a.stats[0], self.b.stats[0]), (34, 33))
+        self.assertEqual(self.rig.log.records[-1].fields["missed_slot"], 0)
+
+    def test_partial_priority_change_is_undone_on_interrupt(self):
+        import ctypes
+        import ctypes.wintypes  # Load before simulating Windows on other platforms.
+
+        kernel = Mock()
+        kernel.GetCurrentProcess.return_value = 1
+        kernel.GetCurrentThread.return_value = 2
+        kernel.GetPriorityClass.return_value = 0x20
+        kernel.GetThreadPriority.return_value = 0
+        kernel.SetThreadPriority.side_effect = [KeyboardInterrupt, True]
+        with patch.object(ctypes, "windll", Mock(kernel32=kernel), create=True), \
+                patch.object(L.os, "name", "nt"), self.assertRaises(KeyboardInterrupt):
+            L._boost_host_priority()
+        self.assertEqual(kernel.SetPriorityClass.call_args_list, [call(1, 0x80), call(1, 0x20)])
+        self.assertEqual(kernel.SetThreadPriority.call_args_list, [call(2, 15), call(2, 0)])
 
     def test_slow_write_is_not_replayed(self):
         original = self.a.can

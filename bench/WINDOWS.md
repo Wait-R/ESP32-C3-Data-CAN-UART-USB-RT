@@ -154,4 +154,8 @@ $macB = Read-Host 'B 板完整 MAC'
 .\bench\start.cmd can-load --mac-a $macA --mac-b $macB --seconds 60 --precise-host
 ```
 
+`--precise-host` 先在 Windows 尝试调整优先级，再开始计算发送时隙、延迟和 FPS。先前首次载入系统接口和调整优先级若耗时超过 5 ms，可能在发送第一帧前就报时隙 0 超时。现在读取不到原优先级时跳过调整，报告记录 `priority_error`。调整后会在写发送窗口日志前尝试恢复，`priority_restore_ok` 表示恢复是否成功。超时后仍停止发送，不补发。
+
+2026-12-27 在虚拟时钟下复核。初始化耗时 6 ms 时，1 秒窗口内每端仍发 100 帧；首帧写入耗时 6 ms 时立即停发。模拟调整中断和日志异常也能调用恢复。运行 `python -B -m unittest discover -s bench`，97 项通过，未调整本机实际优先级或接板复测。
+
 如需指定报告路径，使用 `python -B bench\run.py can-load --mac-a $macA --mac-b $macB --seconds 60 --precise-host --report .build\can-60.json`，文件必须尚不存在（本机 `start.cmd` 会自动选择带 pySerial 的 Python）。更多互操作和开发检查见[台架说明](README.md)。GUI 首包、拔插、无线断线恢复、M01/M02/M04 的设备要求和配对检查见[手工验收](MANUAL.md)。

@@ -63,6 +63,7 @@ def _boost_host_priority():
     """Make the opt-in precise host less likely to be preempted on Windows."""
     if os.name != "nt":
         return {}, None
+    state = None
     try:
         import ctypes
         from ctypes import wintypes
@@ -80,14 +81,22 @@ def _boost_host_priority():
         process, thread = k.GetCurrentProcess(), k.GetCurrentThread()
         old_class = k.GetPriorityClass(process)
         old_priority = k.GetThreadPriority(thread)
+        if not old_class or old_priority == 0x7fffffff:  # THREAD_PRIORITY_ERROR_RETURN
+            return {"priority_error": "无法读取原始优先级，跳过调整"}, None
+        state = (process, thread, old_class, old_priority)
         high_ok = bool(k.SetPriorityClass(process, 0x80))  # HIGH_PRIORITY_CLASS
         critical_ok = bool(k.SetThreadPriority(thread, 15))  # TIME_CRITICAL
         info = {"priority_class": hex(k.GetPriorityClass(process)),
                 "thread_priority": k.GetThreadPriority(thread),
                 "high_priority_ok": high_ok, "time_critical_ok": critical_ok}
-        return info, (process, thread, old_class, old_priority)
-    except Exception as exc:
-        return {"priority_error": f"{type(exc).__name__}: {exc}"}, None
+        return info, state
+    except (Exception, KeyboardInterrupt) as exc:
+        info = {"priority_error": f"{type(exc).__name__}: {exc}"}
+        if state is not None:
+            info["priority_restore_ok"] = _restore_host_priority(state)
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        return info, None
 
 
 def _restore_host_priority(state):
@@ -97,10 +106,13 @@ def _restore_host_priority(state):
         import ctypes
         k = ctypes.windll.kernel32
         process, thread, old_class, old_priority = state
-        k.SetPriorityClass(process, old_class)
-        k.SetThreadPriority(thread, old_priority)
+        try:
+            process_ok = k.SetPriorityClass(process, old_class)
+        finally:
+            thread_ok = k.SetThreadPriority(thread, old_priority)
+        return bool(process_ok and thread_ok)
     except Exception:
-        pass
+        return False
 
 
 def _until(ports, traffic, deadline, *, precise=False):
@@ -130,11 +142,13 @@ def run_can_load(rig, seconds=10, *, precise_host=False):
     end = None
     boost_info = {"precise_host": precise_host}
     boost_state = None
-    start = time.perf_counter()
+    start = None
     try:
         if precise_host:
             info, boost_state = _boost_host_priority()
             boost_info.update(info)
+        # Loading ctypes and changing priorities are outside the measured window.
+        start = time.perf_counter()
         # Offset B by half a period. Never replay missed slots in a burst.
         for slot in range(count * 2):
             index, side = divmod(slot, 2)
@@ -177,13 +191,15 @@ def run_can_load(rig, seconds=10, *, precise_host=False):
             if changed != dict(submitted=count, tx_ok=count, received=count):
                 raise RuntimeError(f"{label} 控制器统计增量异常 {changed}")
     finally:
-        elapsed = (end if end is not None else time.perf_counter()) - start
+        try:
+            elapsed = 0 if start is None else (end if end is not None else time.perf_counter()) - start
+        finally:
+            if boost_state is not None:
+                boost_info["priority_restore_ok"] = _restore_host_priority(boost_state)
         rig.log.info("CAN 双向负载主机发送窗口", target_seconds=seconds,
                      elapsed_ms=round(elapsed * 1000, 3), missed_slot=missed,
                      max_delay_ms=round(max_delay * 1000, 3), max_write_ms=round(max_write * 1000, 3),
                      **boost_info,
                      **{label: dict(vars(t), host_fps=round(t.sent / elapsed, 3) if elapsed else None)
                         for label, t in zip("AB", traffic)})
-        if boost_state is not None:
-            _restore_host_priority(boost_state)
     rig.log.pass_("M06 每端每 10 ms 一帧", bit_s=500000, frames_per_side=count)
