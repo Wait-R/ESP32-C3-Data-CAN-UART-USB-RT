@@ -30,9 +30,7 @@ class _Traffic:
 def _read(ports, traffic):
     for side, port in enumerate(ports):
         # An empty Port.poll() sleeps, which can consume an entire 5 ms slot.
-        available = port.serial.in_waiting
-        if available:
-            port.feed(port.serial.read(available))
+        port.read_available()
         here, other = traffic[side], traffic[1-side]
         label = "AB"[side]
         if port.data or port.replies or port.stats:
@@ -161,9 +159,12 @@ def run_can_load(rig, seconds=10, *, precise_host=False):
         if missed is None:
             _until(rig.ports, traffic, start + seconds, precise=precise_host)
         end = time.perf_counter()
-        _until(rig.ports, traffic, end + 0.4, precise=precise_host)
+        # Both observation windows must poll through their deadlines. A spin
+        # only schedules the next TX slot and does not service incoming data.
+        _until(rig.ports, traffic, end + 0.4)
         after = rig.counters()
-        _until(rig.ports, traffic, time.perf_counter() + 0.1, precise=precise_host)
+        _until(rig.ports, traffic, time.perf_counter() + 0.1)
+        _read(rig.ports, traffic)
         changes = {label: H.can_stats_delta(a, b).named
                    for label, a, b in zip("AB", before, after)}
         rig.log.info("CAN 控制器统计增量", **changes)

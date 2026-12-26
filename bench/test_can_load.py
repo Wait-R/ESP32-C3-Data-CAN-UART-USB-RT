@@ -94,6 +94,44 @@ class LoadTests(unittest.TestCase):
             L.run_can_load(self.rig, 1)
         self.assertEqual((self.a.stats[0], self.b.stats[0]), (34, 33))
 
+    def test_precise_tail_rejects_duplicate_receipt_after_stats(self):
+        counters = self.rig.counters
+        deadline = None
+
+        def mark_tail():
+            nonlocal deadline
+            result = counters()
+            if self.b.stats[0] == 133:
+                deadline = self.clock.now + 0.05
+            return result
+
+        def advance(end):
+            nonlocal deadline
+            if deadline is not None and end >= deadline:
+                self.a.rx += H.encode_frame(H.TYPE_CAN_RESULT, 199, b"\x00")
+                deadline = None
+            self.clock.now = max(self.clock.now, end)
+
+        with patch.object(self.rig, "counters", mark_tail), \
+                patch.object(self.clock, "sleep", lambda dt: advance(self.clock.now + dt)), \
+                patch.object(self.clock, "spin_until", advance), \
+                patch.object(L, "_boost_host_priority", return_value=({}, None)), \
+                self.assertRaisesRegex(RuntimeError, "回执异常"):
+            L.run_can_load(self.rig, 1, precise_host=True)
+
+    def test_restore_does_not_hide_data_read_during_last_stats(self):
+        rig = R.Rig([H.Port(self.a), H.Port(self.b)], MAC, H.Results())
+        original = rig.counters
+
+        def late_frame():
+            if rig.log.records[-1].name == "M06 每端每 10 ms 一帧":
+                self.a.rx += H.encode_frame(H.TYPE_CAN_FRAME, 0, L._frame(1, 99).encode_body())
+            return original()
+
+        with patch.object(rig, "counters", late_frame), self.assertRaisesRegex(R.CheckFailed, "恢复前"):
+            rig.run("can-load", 1)
+        self.assertEqual((self.a.active, self.b.active), (self.a.initial, self.b.initial))
+
     def test_duplicate_receipt_fails(self):
         original = self.a.can
 

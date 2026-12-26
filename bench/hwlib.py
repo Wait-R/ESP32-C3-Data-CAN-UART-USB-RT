@@ -1208,11 +1208,21 @@ class Port:
             else:
                 raise ValueError(f"意外帧类型 {fr.type}")
 
+    def read_available(self):
+        """读完本次快照中的字节，允许短读；新到字节留至下轮，空闲时不等待。"""
+        remaining = self.serial.in_waiting
+        if not remaining:
+            return False
+        while remaining:
+            chunk = self.serial.read(remaining)
+            if not chunk:
+                raise TimeoutError("读取已到达的串口数据超时")
+            self.feed(chunk)
+            remaining -= len(chunk)
+        return True
+
     def poll(self):
-        n = self.serial.in_waiting
-        if n:
-            self.feed(self.serial.read(n))
-        else:
+        if not self.read_available():
             time.sleep(0.001)
 
     def _take(self, queue):

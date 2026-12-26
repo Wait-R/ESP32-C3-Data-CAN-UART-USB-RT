@@ -276,6 +276,12 @@ class Rig:
                 {"can": self.can_matrix, "radio": self.radio_matrix, "uart": self.uart_matrix}[suite]()
             if suite in ("can", "can-config", "can-load"):
                 pre_restore = self.counters()
+                # Stats reads may also have parsed late frames. Validate the
+                # original parsers before recovery creates new ones, even on a short read.
+                for label, port in zip("AB", self.ports):
+                    port.read_available()
+                    check(not (port.parser.pending or port.data or port.replies or port.stats
+                               or port.receipts or port.can_in), f"{label} 恢复前仍有半帧或意外数据")
                 switched = any((c.can, c.listen) != (s.cfg.can, s.cfg.listen)
                                for c, s in zip(self.current, self.baseline))
         except (Exception, KeyboardInterrupt) as exc:
