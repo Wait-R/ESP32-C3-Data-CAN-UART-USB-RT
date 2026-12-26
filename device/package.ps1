@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([pscustomobject]$ReleaseSource)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -7,9 +7,15 @@ if (-not $env:IDF_PATH) { throw 'Activate the ESP-IDF 6.1 environment first.' }
 
 Push-Location $PSScriptRoot
 try {
+    if ($ReleaseSource) {
+        $root = Split-Path -Parent $PSScriptRoot
+        . "$root/build-source.ps1"
+        Assert-C3ReleaseSource $root $ReleaseSource
+    }
     $idf = Join-Path $env:IDF_PATH 'tools/idf.py'
     & python $idf build
     if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+    if ($ReleaseSource) { Write-C3FirmwareSource $root $ReleaseSource }
 
     $settings = Get-Content -Raw -LiteralPath 'build/flasher_args.json' | ConvertFrom-Json
     $layout = [ordered]@{

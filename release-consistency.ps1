@@ -1,11 +1,12 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$ReleaseDir,
-    [string]$Root = $PSScriptRoot
+    [string]$Root = $PSScriptRoot,
+    [switch]$Create
 )
 
-# Verify the packaged bytes against the build output and write a local release
-# record. This script is offline: it never opens a serial port or a device.
+# Default to a read-only check of the archived release, independent of HEAD.
+# Only -Create may bind a new directory to a verified firmware build.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 Add-Type -AssemblyName System.IO.Compression
@@ -36,7 +37,65 @@ function Get-C3RecordText([byte[]]$Bytes, [int]$Offset, [int]$Length) {
 }
 
 function Write-C3Utf8File([string]$Path, [string]$Text) {
-    [IO.File]::WriteAllText($Path, $Text, [Text.UTF8Encoding]::new($false))
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
+        $stream.Write($bytes, 0, $bytes.Length)
+    } finally { $stream.Dispose() }
+}
+
+function Assert-C3ZipFirmware($FirmwareZip, $CombinedZip, $AppHash, $BootHash, $TableHash) {
+    $hashes = [ordered]@{
+        'bootloader.bin' = $BootHash
+        'partition-table.bin' = $TableHash
+        'c3link.bin' = $AppHash
+    }
+    foreach ($entry in $hashes.Keys) {
+        if ((Get-C3ZipEntrySha256 $FirmwareZip $entry) -ne $hashes[$entry]) {
+            throw "Firmware ZIP $entry differs from dist/firmware or recorded image"
+        }
+        if ((Get-C3ZipEntrySha256 $CombinedZip "firmware/$entry") -ne $hashes[$entry]) {
+            throw "Combined ZIP firmware/$entry differs from dist/firmware or recorded image"
+        }
+    }
+}
+
+$jsonPath = Join-Path $ReleaseDir '构建一致性.json'
+$mdPath = Join-Path $ReleaseDir '构建一致性.md'
+if (!$Create) {
+    $archive = Get-Content -LiteralPath $jsonPath -Raw -Encoding utf8 | ConvertFrom-Json
+    $version = $archive.version
+    $fw = $archive.firmware
+    if ($archive.schema -notin 1, 2 -or $archive.product -cne 'C3Link' -or
+        $version -notmatch '^\d+\.\d+\.\d+$' -or $archive.desktop.version -cne $version -or
+        $fw.gitDirty -isnot [bool] -or $fw.gitDirty -or
+        $fw.gitCommit -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {
+        throw 'Invalid archived release identity'
+    }
+    $md = Get-Content -LiteralPath $mdPath -Raw -Encoding utf8
+    if (!$md.Contains($fw.gitCommit) -or !$md.Contains($fw.appSha256) -or
+        ($archive.schema -eq 2 -and (Get-C3Sha256 $mdPath) -ne $archive.markdownSha256)) {
+        throw 'Archived Markdown differs from the release record'
+    }
+    $base = "C3Link_$($version)_x64"
+    $fwName = "C3Link_Firmware_$version.zip"
+    $combinedName = "C3Link_$version.zip"
+    $names = @($fwName, $combinedName, "$base-offline-setup.exe", "$base-WebView2.zip", "$base-Portable-WebView2/C3Link.exe")
+    if ($archive.packages.Count -ne $names.Count) { throw 'Unexpected release package count' }
+    foreach ($name in $names) {
+        $items = @($archive.packages | Where-Object { $_.name -ceq $name })
+        $path = Join-Path $ReleaseDir $name
+        if ($items.Count -ne 1 -or (Get-C3Sha256 $path) -ne $items[0].sha256 -or
+            (Get-Item -LiteralPath $path).Length -ne $items[0].sizeBytes) {
+            throw "Archived package mismatch: $name"
+        }
+    }
+    Assert-C3ZipFirmware "$ReleaseDir/$fwName" "$ReleaseDir/$combinedName" $fw.appSha256 $fw.bootloaderSha256 $fw.partitionTableSha256
+    Write-Host "Verified archived C3Link v$version, recorded commit $($fw.gitCommit) (read only)"
+    return
+}
+if ((Test-Path -LiteralPath $jsonPath) -or (Test-Path -LiteralPath $mdPath)) {
+    throw 'Release record already exists; use a new directory or omit -Create for read-only verification'
 }
 
 $package = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $Root 'desktop/package.json') | ConvertFrom-Json
@@ -56,20 +115,13 @@ if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Missing desktop Ca
 $cargoVersion = $Matches[1]
 if ($cargoVersion -cne $version) { throw "Desktop Cargo version $cargoVersion differs from package version $version" }
 
-# A release record must name the commit that produced the firmware. Dirty
-# tracked files make that statement ambiguous, so fail before writing anything.
-$commit = (& git -C $Root rev-parse HEAD 2>$null)
-if ($LASTEXITCODE -ne 0 -or !$commit) { throw 'Cannot read firmware Git commit' }
-$commit = ([string]$commit).Trim()
-# Support repositories using either the classic SHA-1 or SHA-256 object
-# format (the production checkout is SHA-256 and reports a 64-character ID).
-if ($commit -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') { throw "Invalid Git commit: $commit" }
-$branch = (& git -C $Root rev-parse --abbrev-ref HEAD 2>$null)
-if ($LASTEXITCODE -ne 0 -or !$branch) { throw 'Cannot read Git branch' }
-$branch = ([string]$branch).Trim()
-$dirty = (& git -C $Root status --porcelain --untracked-files=no 2>$null)
-if ($LASTEXITCODE -ne 0) { throw 'Cannot read Git working tree status' }
-if ($dirty) { throw 'Working tree is not clean; commit tracked changes before producing a release record' }
+. "$PSScriptRoot/build-source.ps1"
+$stampPath = Join-Path $Root 'device/build/c3link-source.json'
+if (!(Test-Path -LiteralPath $stampPath -PathType Leaf)) { throw 'Missing firmware build source record' }
+$stamp = Get-Content -LiteralPath $stampPath -Raw -Encoding utf8 | ConvertFrom-Json
+Assert-C3ReleaseSource $Root $stamp
+$commit = $stamp.gitCommit
+$branch = $stamp.gitBranch
 
 $flashArgs = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $Root 'device/build/flasher_args.json') | ConvertFrom-Json
 if ($flashArgs.extra_esptool_args.chip -cne 'esp32c3' -or
@@ -118,6 +170,11 @@ if ($appProduct -cne 'c3link') { throw "Firmware descriptor product is $appProdu
 if ($appVersion -cne $version) { throw "Firmware descriptor version $appVersion differs from package version $version" }
 if ($idfVersion -notmatch '^v?6\.1(\.|$)') { throw "Firmware descriptor ESP-IDF version is $idfVersion, expected 6.1.x" }
 if ($app.Length -gt 0x200000) { throw "Firmware application exceeds the 2 MiB factory slot: $($app.Length) bytes" }
+if ($stamp.schema -ne 1 -or $stamp.espIdfVersion -cne $idfVersion -or !$stamp.compiler -or
+    $stamp.compilerSha256 -cnotmatch '^[0-9a-f]{64}$' -or $stamp.appSha256 -cne $buildAppHash -or
+    $stamp.bootloaderSha256 -cne $distBootHash -or $stamp.partitionTableSha256 -cne $distTableHash) {
+    throw 'Firmware does not match the compile-time source record'
+}
 
 $fwName = "C3Link_Firmware_$version.zip"
 $combinedName = "C3Link_$version.zip"
@@ -132,19 +189,7 @@ if ((Get-C3Sha256 $distZip) -ne (Get-C3Sha256 $releaseZip)) {
     throw "Release directory $combinedName differs from dist/$combinedName"
 }
 
-foreach ($entry in @('bootloader.bin', 'partition-table.bin', 'c3link.bin')) {
-    $sourceHash = if ($entry -eq 'c3link.bin') { $distAppHash } elseif ($entry -eq 'bootloader.bin') { $distBootHash } else { $distTableHash }
-    if ((Get-C3ZipEntrySha256 $fwZip $entry) -ne $sourceHash) {
-        throw "Firmware ZIP $entry differs from dist/firmware"
-    }
-}
-foreach ($entry in @('firmware/bootloader.bin', 'firmware/partition-table.bin', 'firmware/c3link.bin')) {
-    $leaf = Split-Path -Leaf $entry
-    $sourceHash = if ($leaf -eq 'c3link.bin') { $distAppHash } elseif ($leaf -eq 'bootloader.bin') { $distBootHash } else { $distTableHash }
-    if ((Get-C3ZipEntrySha256 $releaseZip $entry) -ne $sourceHash) {
-        throw "Combined ZIP $entry differs from dist/firmware"
-    }
-}
+Assert-C3ZipFirmware $fwZip $releaseZip $distAppHash $distBootHash $distTableHash
 
 $packages = [Collections.Generic.List[object]]::new()
 foreach ($name in @($fwName, $combinedName, $installerRel, $webviewRel, $portableRel)) {
@@ -158,7 +203,7 @@ foreach ($name in @($fwName, $combinedName, $installerRel, $webviewRel, $portabl
 
 $packagedAt = [DateTimeOffset]::Now.ToString('yyyy-MM-ddTHH:mm:sszzz')
 $record = [ordered]@{
-    schema = 1
+    schema = 2
     product = 'C3Link'
     version = $version
     firmware = [ordered]@{
@@ -166,6 +211,8 @@ $record = [ordered]@{
         gitBranch = $branch
         gitDirty = $false
         espIdfVersion = $idfVersion
+        compiler = $stamp.compiler
+        compilerSha256 = $stamp.compilerSha256
         target = 'esp32c3'
         targetChip = 'ESP32-C3'
         flashSize = '4MB'
@@ -197,11 +244,6 @@ $record = [ordered]@{
     boardReadback = 'not_checked'
 }
 
-$recordDir = $ReleaseDir
-$jsonPath = Join-Path $recordDir '构建一致性.json'
-$mdPath = Join-Path $recordDir '构建一致性.md'
-$json = $record | ConvertTo-Json -Depth 8
-
 $lines = [Collections.Generic.List[string]]::new()
 $lines.Add("# C3Link v$version 构建一致性记录")
 $lines.Add('')
@@ -215,6 +257,7 @@ $lines.Add("| 固件 Git 提交 | ``$commit``（分支 ``$branch``，工作区�
 $lines.Add("| 固件编译时间 | $compiledDate $compiledTime（取自应用描述符） |")
 $lines.Add("| 打包时间 | $packagedAt |")
 $lines.Add("| ESP-IDF 版本 | $idfVersion |")
+$lines.Add("| 编译器及 SHA-256 | $($stamp.compiler) / $($stamp.compilerSha256) |")
 $lines.Add('| 芯片目标 | esp32c3（ESP32-C3） |')
 $lines.Add('| Flash 容量 | 4 MiB（4MB，dio，80m） |')
 $lines.Add("| 应用分区偏移 / 大小 | 0x10000 / $($app.Length) 字节 |")
@@ -238,8 +281,10 @@ $lines.Add('本记录由 `release-consistency.ps1` 在发布打包末尾生成�
 $lines.Add('')
 
 # Write only after every assertion has passed.
-Write-C3Utf8File $jsonPath $json
+Assert-C3ReleaseSource $Root $stamp
 Write-C3Utf8File $mdPath (($lines -join "`n") + "`n")
+$record.markdownSha256 = Get-C3Sha256 $mdPath
+Write-C3Utf8File $jsonPath ($record | ConvertTo-Json -Depth 8)
 Write-Host "Verified release consistency for C3Link v$version"
 Write-Host "  firmware commit: $commit"
 Write-Host "  app SHA-256:     $distAppHash"

@@ -7,6 +7,10 @@ param(
 # or change the environment of the invoking shell.
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+if ($Task -eq 'Release') {
+    . "$root/build-source.ps1"
+    $releaseSource = Get-C3ReleaseSource $root
+}
 $cache = Join-Path $root '.build/native'
 $dist = Join-Path $root 'dist'
 $version = (Get-Content "$root/desktop/package.json" -Raw -Encoding UTF8 | ConvertFrom-Json).version
@@ -65,6 +69,7 @@ function New-C3LocalRelease([string]$dir) {
     if ((Get-Item $exe).VersionInfo.ProductVersion -ne $version) { throw 'Portable EXE version mismatch' }
     # Check the firmware bytes in build/dist/ZIPs, then write the offline release
     # record before publishing the pointer to this directory.
+    & "$root/release-consistency.ps1" -ReleaseDir $dir -Create
     & "$root/release-consistency.ps1" -ReleaseDir $dir
     # Publish the pointer only after all jobs and hash checks have succeeded.
     [ordered]@{
@@ -112,7 +117,7 @@ try {
     if (Test-Path -LiteralPath $private) { . $private }
     if (!$env:IDF_PATH -or !$env:IDF_PYTHON_ENV_PATH) { throw 'Activate ESP-IDF 6.1 first' }
     $env:PATH = "$env:IDF_PYTHON_ENV_PATH/Scripts;$env:PATH"
-    & ./device/package.ps1
+    & ./device/package.ps1 -ReleaseSource $releaseSource
     & ./bundle.ps1
     $out = Join-Path $dist ("C3Link-$version-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
     New-Item -ItemType Directory -Path $out | Out-Null

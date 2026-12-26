@@ -6,6 +6,7 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $source = (Resolve-Path "$PSScriptRoot/../..").Path
 $script = Join-Path $source 'release-consistency.ps1'
+. "$source/build-source.ps1"
 $case = Join-Path $source ('.build/release-consistency-test-' + [Guid]::NewGuid().ToString('N'))
 $release = Join-Path $case 'dist/C3Link-4.5.6-20990101-000000'
 $version = '4.5.6'
@@ -50,7 +51,7 @@ function Get-TestHash([string]$Path) {
 }
 
 try {
-    foreach ($dir in 'desktop/src-tauri', 'device/build/bootloader', 'device/build/partition_table',
+    foreach ($dir in 'desktop/src-tauri', 'device/main/core', 'device/build/bootloader', 'device/build/partition_table',
         'dist/firmware', 'dist/desktop') {
         New-Item -ItemType Directory -Path (Join-Path $case $dir) -Force | Out-Null
     }
@@ -71,6 +72,10 @@ try {
         extra_esptool_args = [ordered]@{ chip = 'esp32c3' }
     }
     Write-TestUtf8 "$case/device/build/flasher_args.json" ($flash | ConvertTo-Json -Depth 5)
+    Write-TestUtf8 "$case/device/build/compiler.exe" 'fixture compiler'
+    Write-TestUtf8 "$case/device/build/project_description.json" (@{
+        git_revision = 'v6.1'; c_compiler = "$case/device/build/compiler.exe"
+    } | ConvertTo-Json)
 
     # Git must be clean before a release record is written. The image/build
     # outputs are ignored so tampering with them does not dirty the tree.
@@ -118,12 +123,15 @@ try {
         New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
         [IO.File]::WriteAllBytes((Join-Path $portableDir 'C3Link.exe'), [Text.Encoding]::ASCII.GetBytes('fixture portable exe'))
     }
+    $initial = Get-C3ReleaseSource $case
     Write-FixtureFirmware
+    Write-C3FirmwareSource $case $initial
 
     $trackedFiles = @(
         "dist/C3Link_$version.zip",
         "dist/firmware/c3link.bin",
         'device/build/c3link.bin',
+        'device/build/c3link-source.json',
         'desktop/src-tauri/tauri.conf.json',
         'desktop/src-tauri/Cargo.toml'
     )
@@ -166,7 +174,7 @@ try {
         & $Tamper
         $succeeded = $false
         try {
-            & $script -Root $case -ReleaseDir $release | Out-Null
+            & $script -Root $case -ReleaseDir $release -Create | Out-Null
             $succeeded = $true
         } catch {
             if (!$_.Exception.Message.Contains($Expected)) {
@@ -181,7 +189,7 @@ try {
     }
 
     # Success path.
-    & $script -Root $case -ReleaseDir $release | Out-Null
+    & $script -Root $case -ReleaseDir $release -Create | Out-Null
     $json = Join-Path $release '构建一致性.json'
     $md = Join-Path $release '构建一致性.md'
     if (!(Test-Path -LiteralPath $json) -or !(Test-Path -LiteralPath $md)) { throw 'Record was not written' }
@@ -191,6 +199,9 @@ try {
     Assert-TestEqual $record.firmware.gitCommit $commit 'gitCommit'
     Assert-TestEqual $record.firmware.gitDirty $false 'gitDirty'
     Assert-TestEqual $record.firmware.espIdfVersion 'v6.1' 'espIdfVersion'
+    Assert-TestEqual $record.firmware.compiler 'compiler.exe' 'compiler'
+    Assert-TestEqual $record.firmware.compilerSha256 (Get-TestHash "$case/device/build/compiler.exe") 'compiler hash'
+    Assert-TestEqual $record.markdownSha256 (Get-TestHash $md) 'markdown digest'
     Assert-TestEqual $record.firmware.target 'esp32c3' 'target'
     Assert-TestEqual $record.firmware.flashSize '4MB' 'flashSize'
     Assert-TestEqual $record.firmware.appSize 512 'appSize'
@@ -207,6 +218,41 @@ try {
         throw 'Markdown record is missing commit, app hash or the readback qualifier'
     }
 
+    $originalJson = Get-TestHash $json
+    $originalMd = Get-TestHash $md
+    & $script -Root $case -ReleaseDir $release
+    # Older archived records lack compiler and Markdown digests. Verification
+    # must still work without writing those fields back into the old archive.
+    $savedJson = [IO.File]::ReadAllBytes($json)
+    $record.schema = 1
+    $record.PSObject.Properties.Remove('markdownSha256')
+    $record.firmware.PSObject.Properties.Remove('compiler')
+    $record.firmware.PSObject.Properties.Remove('compilerSha256')
+    Write-TestUtf8 $json ($record | ConvertTo-Json -Depth 8)
+    $legacyHash = Get-TestHash $json
+    & $script -Root $case -ReleaseDir $release
+    Assert-TestEqual (Get-TestHash $json) $legacyHash 'legacy archive is read-only'
+    [IO.File]::WriteAllBytes($json, $savedJson)
+    try {
+        & $script -Root $case -ReleaseDir $release -Create
+        throw 'Overwriting a previous record succeeded'
+    } catch { if (!$_.Exception.Message.Contains('Release record already exists')) { throw } }
+    [IO.File]::AppendAllText("$release/C3Link_$version.zip", 'tamper')
+    try {
+        & $script -Root $case -ReleaseDir $release
+        throw 'Archived tamper went undetected'
+    } catch { if (!$_.Exception.Message.Contains('Archived package mismatch')) { throw } }
+    Assert-TestEqual (Get-TestHash $json) $originalJson 'read-only JSON'
+    Assert-TestEqual (Get-TestHash $md) $originalMd 'read-only Markdown'
+
+    Test-Reject 'missing compile record' 'Missing firmware build source record' {
+        Remove-Item -LiteralPath "$case/device/build/c3link-source.json"
+    }
+    Test-Reject 'changed build and dist' 'compile-time source record' {
+        foreach ($path in "$case/device/build/c3link.bin", "$case/dist/firmware/c3link.bin") {
+            [IO.File]::AppendAllText($path, 'same version, different bytes')
+        }
+    }
     Test-Reject 'dist firmware tamper' 'c3link.bin differs between build and dist' {
         $path = "$case/dist/firmware/c3link.bin"
         $bytes = [IO.File]::ReadAllBytes($path)
@@ -263,8 +309,30 @@ try {
     Test-Reject 'missing package' 'Missing release input' {
         Remove-Item -LiteralPath (Join-Path $release "C3Link_$($version)_x64-WebView2.zip") -Force
     }
+    $extra = Join-Path $case 'device/main/core/local_extra.c'
+    Test-Reject 'untracked CMake glob source' 'Working tree is not clean' {
+        Write-TestUtf8 $extra 'int local_only(void) { return 42; }'
+    }
+    Add-Content -LiteralPath "$case/.git/info/exclude" -Value '/device/main/core/local_extra.c' -Encoding ascii
+    Test-Reject 'ignored CMake glob source' 'Untracked build inputs' {}
+    Remove-Item -LiteralPath $extra
+    Restore-Fixture
+    & $script -Root $case -ReleaseDir $release -Create
+    $originalJson = Get-TestHash $json
+    $originalMd = Get-TestHash $md
+    Add-Content -LiteralPath "$case/device/CMakeLists.txt" -Value '# commit B without a rebuild' -Encoding utf8
+    & git -C $case commit --quiet -am 'change source without rebuilding'
+    if ($LASTEXITCODE) { throw 'fixture commit B failed' }
+    & $script -Root $case -ReleaseDir $release
+    Assert-TestEqual (Get-TestHash $json) $originalJson 'must keep commit A'
+    Assert-TestEqual (Get-TestHash $md) $originalMd 'must keep commit A Markdown'
+    try {
+        Write-C3FirmwareSource $case $initial
+        throw 'Commit change during build went undetected'
+    } catch { if (!$_.Exception.Message.Contains('Git source changed')) { throw } }
+    Test-Reject 'old build on new HEAD' 'Git source changed' {}
     $ok = $true
-    Write-Output 'PASS release consistency checks four firmware locations, descriptor/target/IDF versions, desktop version, package digests and clean Git commit; rejects tampered or missing artifacts'
+    Write-Output 'PASS release source, untracked/ignored inputs, commit change, archive verification, firmware/desktop versions, image and package digests'
 } finally {
     if ($ok -and (Test-Path -LiteralPath $case)) {
         $resolvedCase = (Resolve-Path -LiteralPath $case).Path
