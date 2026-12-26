@@ -39,10 +39,17 @@ static bool uart_payload, usb_payload;
 static C3Config current;
 static twai_node_handle_t bus;
 static bool transmitting; // core task only, released after consuming the ISR outcome
-static atomic_int completion;
-static atomic_uint bus_drops;
-static atomic_uint bus_faults[C3_CAN_OTHER + 1];
-static atomic_uint bus_off_seen, recovery_complete;
+typedef struct {
+    atomic_int completion;
+    atomic_uint drops, faults[C3_CAN_OTHER + 1], recovered;
+} BusEvents;
+static BusEvents batches[2];
+static atomic_uint active_batch, bus_off_seen;
+
+static inline BusEvents *IRAM_ATTR bus_events(void)
+{
+    return &batches[atomic_load(&active_batch)];
+}
 static uint32_t last_start, last_status;
 static bool recovering; // only the core task starts and retires a recovery
 
@@ -77,11 +84,11 @@ static bool IRAM_ATTR bus_state(twai_node_handle_t node, const twai_state_change
         return false;
     if (event->new_sta == TWAI_ERROR_BUS_OFF) {
         if (!atomic_exchange(&bus_off_seen, 1))
-            atomic_fetch_add(&bus_faults[C3_CAN_BUS_OFF], 1);
+            atomic_fetch_add(&bus_events()->faults[C3_CAN_BUS_OFF], 1);
     } else if (event->old_sta == TWAI_ERROR_BUS_OFF && event->new_sta == TWAI_ERROR_ACTIVE) {
         // This is the edge on which IDF 6.1 releases the interrupted TX slot.
         atomic_store(&bus_off_seen, 0);
-        atomic_store(&recovery_complete, 1);
+        atomic_store(&bus_events()->recovered, 1);
     }
     return false;
 }
@@ -95,24 +102,24 @@ static bool IRAM_ATTR bus_error(twai_node_handle_t node, const twai_error_event_
     C3CanFault kind = f.arb_lost ? C3_CAN_ARB_LOST : f.ack_err ? C3_CAN_NO_ACK :
                       f.bit_err ? C3_CAN_BIT_ERROR : (f.form_err || f.stuff_err) ? C3_CAN_FRAME_ERROR :
                       C3_CAN_OTHER;
-    atomic_fetch_add(&bus_faults[kind], 1);
+    atomic_fetch_add(&bus_events()->faults[kind], 1);
     return false;
 }
 
-static void report_bus(uint32_t now)
+static void report_events(BusEvents *events, uint32_t now)
 {
-    unsigned n = atomic_exchange(&bus_drops, 0);
+    unsigned n = atomic_exchange(&events->drops, 0);
     if (n)
         c3_can_rx_lost(n, now);
     // The controller can recover and enter bus-off again between two status
     // polls. Only another explicit recover() can produce a second completion.
-    bool resumed = atomic_exchange(&recovery_complete, 0) && recovering;
+    bool resumed = atomic_exchange(&events->recovered, 0) && recovering;
     if (resumed) {
         c3_can_recovered(now);
         recovering = false;
     }
     // 先记失败帧数，最后记控制器给出的具体原因。
-    int done = atomic_exchange(&completion, 0);
+    int done = atomic_exchange(&events->completion, 0);
     if ((done || resumed) && transmitting) {
         // IDF releases the old TX slot on recovery. If the controller never
         // reported TX_DONE, retire that ticket as aborted, never as success.
@@ -120,10 +127,24 @@ static void report_bus(uint32_t now)
         transmitting = false;
     }
     for (int i = C3_CAN_OTHER; i >= 0; --i) {
-        unsigned count = atomic_exchange(&bus_faults[i], 0);
+        unsigned count = atomic_exchange(&events->faults[i], 0);
         if (count)
             c3_can_fault((C3CanFault)i, count, now);
     }
+}
+
+static void report_bus(uint32_t now)
+{
+    report_events(bus_events(), now);
+}
+
+void wired_can_boundary(void)
+{
+    // ESP32-C3 is single-core. Once the task swaps banks, no ISR is still
+    // writing the old one. Interrupts during the drain belong to the new
+    // session and are consumed after the core changes its host flag.
+    unsigned previous = atomic_fetch_xor(&active_batch, 1U);
+    report_events(&batches[previous], clock_ms());
 }
 
 /**
@@ -132,7 +153,7 @@ static void report_bus(uint32_t now)
  * 回调 cookie 与当前节点代次不符时直接忽略。立即取走节点中的一帧，
  * 并随帧保存当前接收许可代次。许可关闭（偶数代次）时取走硬件帧但不计
  * 丢弃；许可有效时拒绝 DLC>8、CAN FD 帧（fdf）及驱动读取失败的帧并
- * 计入 bus_drops。接收队列满时丢弃最旧一帧再放入新帧，同时累计丢弃数。
+ * 计入当前批次的 drops。接收队列满时丢弃最旧一帧再放入新帧，同时累计丢弃数。
  * 返回是否有更高优先级任务被唤醒。
  */
 static bool IRAM_ATTR rx_done(twai_node_handle_t node, const twai_rx_done_event_data_t *event, void *ctx)
@@ -146,7 +167,7 @@ static bool IRAM_ATTR rx_done(twai_node_handle_t node, const twai_rx_done_event_
     if (!(item.generation & 1U))
         return false; // drained intentionally, not a peripheral overflow
     if (err != ESP_OK || msg.header.dlc > 8 || msg.header.fdf) {
-        atomic_fetch_add(&bus_drops, 1);
+        atomic_fetch_add(&bus_events()->drops, 1);
         return false;
     }
     item.frame.id = msg.header.id;
@@ -158,7 +179,7 @@ static bool IRAM_ATTR rx_done(twai_node_handle_t node, const twai_rx_done_event_
         BusRx discarded;
         xQueueReceiveFromISR(bus_frames, &discarded, &wake);
         xQueueSendFromISR(bus_frames, &item, &wake);
-        atomic_fetch_add(&bus_drops, 1);
+        atomic_fetch_add(&bus_events()->drops, 1);
     }
     return wake == pdTRUE;
 }
@@ -174,7 +195,7 @@ static bool IRAM_ATTR tx_done(twai_node_handle_t node, const twai_tx_done_event_
     (void)node;
     if ((uintptr_t)ctx != atomic_load(&node_generation))
         return false;
-    atomic_store(&completion, event->is_tx_success ? 1 : -1);
+    atomic_store(&bus_events()->completion, event->is_tx_success ? 1 : -1);
     return false;
 }
 
@@ -210,7 +231,7 @@ static void stop_bus(void)
         esp_err_t disabled = twai_node_disable(bus);
         esp_err_t deleted = twai_node_delete(bus);
         if (disabled == ESP_ERR_INVALID_STATE && deleted == ESP_ERR_INVALID_STATE &&
-            recovering && atomic_load(&recovery_complete)) {
+            recovering && atomic_load(&bus_events()->recovered)) {
             twai_node_disable(bus);
             deleted = twai_node_delete(bus);
         }

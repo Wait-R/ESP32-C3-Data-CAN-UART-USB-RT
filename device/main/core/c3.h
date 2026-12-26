@@ -108,6 +108,8 @@ typedef struct {
     void (*sync_can)(const C3Config *target);
     /** 返回正在工作的控制器配置，未启动时返回 NULL。仅限核心任务使用。 */
     const C3Config *(*can_runtime)(void);
+    /** 会话标志切换前划分中断批次，用旧状态结算已发生的 CAN 事件。只在主任务执行。 */
+    void (*can_boundary)(void);
 } C3Hal;
 
 /**

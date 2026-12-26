@@ -495,6 +495,37 @@ static void read_config(uint8_t cfg[CFG])
     cfg[38] = cfg[39] = 0;
 }
 
+static void session_history_test(void)
+{
+    const twai_error_event_data_t format = {.err_flags = {.form_err = true}};
+    const twai_error_event_data_t bit = {.err_flags = {.bit_err = true}};
+    uint8_t page[HISTORY_PAGE];
+    unsigned len, starts = attempts;
+    unsigned old_format = g.can_counts[CAN_FORMAT_ERR], old_bit = g.can_counts[CAN_BIT_ERR];
+    // No poll between an IRQ and the USB command consuming its counters.
+    cbs.on_error(wired_bus, &format, callback_cookie);
+    manage_usb(ENTER, key, sizeof key, 0);
+    cbs.on_error(wired_bus, &format, callback_cookie);
+    cbs.on_error(wired_bus, &bit, callback_cookie);
+    manage_usb(LEAVE, NULL, 0, 0);
+    cbs.on_error(wired_bus, &bit, callback_cookie);
+    tick_hw(111);
+    assert(!c3_paused() && wired_bus && attempts == starts);
+    assert(g.can_counts[CAN_FORMAT_ERR] == old_format + 2 && g.can_counts[CAN_BIT_ERR] == old_bit + 2);
+    assert(history_read(HIST_CAN, 0, page, &len) == 0);
+    unsigned counts[2][2] = {0};
+    for (unsigned j = 0; j < page[2]; ++j) {
+        const uint8_t *p = page + 8 + j * JOURNAL_RECORD_BYTES;
+        if (p[12] == 20 || p[12] == 21) {
+            assert(p[13] == 6 && rd32(p + 24) == 500000);
+            counts[p[12] - 20][!!(p[14] & 16)] += rd32(p + 20);
+        }
+    }
+    for (unsigned i = 0; i < 2; ++i)
+        assert(counts[i][0] == 1 && counts[i][1] == 1);
+    puts("PASS CAN history separates pre-ENTER, in-session and post-LEAVE interrupts without restarting TWAI");
+}
+
 static void apply_transition_test(void)
 {
     uint8_t cfg[CFG];
@@ -685,6 +716,7 @@ int main(void)
     test_hal.flush = wired_flush;
     test_hal.sync_can = wired_sync_can;
     test_hal.can_runtime = wired_can_runtime;
+    test_hal.can_boundary = wired_can_boundary;
     test_hal.write = wired_write;
     test_hal.can = wired_can;
     cfg_now.mode = 6;
@@ -707,6 +739,7 @@ int main(void)
         printf("PASS %u brp=%u tseg1=%u tseg2=%u sjw=%u\n", rates[i], bt.brp, bt.tseg_1, bt.tseg_2, bt.sjw);
     }
     assert(node_config.fail_retry_cnt == 0);
+    session_history_test();
     apply_transition_test();
     // A local configuration session must not add a stop pulse to the bus when
     // CAN settings are unchanged. Keep this distinct from all other pauses.

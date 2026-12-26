@@ -166,7 +166,7 @@ static const JournalIO *find_log(JournalIO *io, const char *name, unsigned subty
 static C3Hal hal = {
     .load = load, .save = save, .digest = digest, .pubkey = public_key, .shared = shared,
     .apply = wired_apply, .write = wired_write, .can = wired_can, .flush = wired_flush,
-    .sync_can = wired_sync_can, .can_runtime = wired_can_runtime,
+    .sync_can = wired_sync_can, .can_runtime = wired_can_runtime, .can_boundary = wired_can_boundary,
     .radio = radio_configure, .send = radio_send, .led = board_led,
     .random = esp_random, .reboot = esp_restart, .radio_power = radio_power,
     .actual_rate = radio_actual_rate,

@@ -202,6 +202,8 @@ void guarded_command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data,
  */
 void leave_config(void)
 {
+    if (g.h->can_boundary)
+        g.h->can_boundary();
     g.host = false;
     g.port = 0;
     if (g.req_n && g.req[0] == APPLY)
@@ -486,6 +488,12 @@ void command(unsigned port, uint8_t k, uint16_t id, const uint8_t *data, unsigne
             }
         }
         if (!code) {
+            if (!g.host && g.h->can_boundary) {
+                // Retire the business ticket before draining a latched TX result.
+                // purge() below still clears queues after the host flag is set.
+                g.cq.active = 0;
+                g.h->can_boundary();
+            }
             g.port = port;
             g.host = true;
             g.last_host = g.now;

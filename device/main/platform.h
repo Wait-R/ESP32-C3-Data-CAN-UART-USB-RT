@@ -63,3 +63,4 @@ void wired_flush(void);
 void wired_sync_can(const C3Config *target);
 /** @brief 返回控制器当前运行配置；节点未启动时返回 NULL。 */
 const C3Config *wired_can_runtime(void);
+void wired_can_boundary(void);
