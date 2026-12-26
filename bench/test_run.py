@@ -91,15 +91,15 @@ class Board:
             status = 2
             self.stats[5] += 1
         else:
-            status = int(self.other.active.listen)
+            status = int(self.other.active.mode != 6 or self.other.active.listen)
             self.stats[0] += 1
             self.stats[status + 1] += 1
             self.stats[6] += status
-            if status:
+            if status and self.other.active.mode == 6:
                 # A two-node listen-only bus has no ACK source. The sender
                 # fails and its error flag corrupts the frame for the listener.
                 self.other.stats[8] += 1
-            elif not self.other.managing:
+            elif not status and not self.other.managing:
                 self.other.stats[3] += 1
                 self.other.rx += H.encode_frame(33, 0, f.body)
         self.rx += H.encode_frame(34, f.seq, bytes([status]))

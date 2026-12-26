@@ -12,7 +12,7 @@ WHEEL = HERE / "wheels" / "pyserial-3.5-py2.py3-none-any.whl"
 WIRING = {
     "check": "两板分别接原生 USB 和天线，无需信号线。确认两端已设为 M06。",
     "can": "仅 CAN_H 对 CAN_H、CAN_L 对 CAN_L、GND 对 GND。各有 120 Ω 终端，断开 UART。",
-    "can-config": "两端 2.2.1，M06 500 kbit/s 正常收发。仅接 H 对 H、L 对 L 和 GND，各有 120 Ω 终端。断开 UART。",
+    "can-config": "两端 2.2.1，M06 500 kbit/s 正常收发。仅两节点 H 对 H、L 对 L 和 GND，各有 120 Ω 终端。断开 UART。M05 探针将让每端各发生一次预期无 ACK 发送失败。",
     "uart": "仅 A 板 TX 接本板 RX、B 板 TX 接本板 RX。两板之间不连线。",
     "radio": "仅 B 板 TX 接本板 RX，A 不接跳线，两板之间不连线。要求两端固件 2.2.x 且已互绑。",
 }

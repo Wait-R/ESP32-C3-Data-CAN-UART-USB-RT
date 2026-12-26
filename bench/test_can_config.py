@@ -37,6 +37,7 @@ class ConfigTests(unittest.TestCase):
             self.assertFalse(board.managing)
             self.assertNotIn(8, board.commands)
             self.assertEqual(board.stats[1] - board.stats[3], 100)
+            self.assertEqual((board.stats[2], board.stats[6]), (34, 34))  # one no-ACK probe
         self.assertEqual(self.rig.log.records[-1].name, "can-config")
 
     def test_old_version_or_wrong_baseline(self):
@@ -105,6 +106,41 @@ class ConfigTests(unittest.TestCase):
         with patch.object(self.a, "write", transition):
             self.run_config()
         self.assertEqual(self.b.stats[8], 41)
+
+    def test_saved_m05_with_m06_still_active_must_fail_and_restore(self):
+        write = self.a.write
+
+        def ignore_m05(raw):
+            previous = self.a.active
+            n = write(raw)
+            if raw[9] == H.CMD_LEAVE and self.a.cfg.mode == 5:
+                self.a.active = previous
+            return n
+
+        with patch.object(self.a, "write", ignore_m05), self.assertRaisesRegex(R.CheckFailed, "回执"):
+            self.run_config()
+        for board in self.a, self.b:
+            self.assertEqual((board.cfg, board.active), (board.initial, board.initial))
+
+    def test_m05_failure_requires_ack_error_and_no_queries_to_m05(self):
+        send, write = self.b.can, self.a.write
+
+        def unrelated_failure(frame):
+            send(frame)
+            if self.a.active.mode == 5:
+                self.b.stats[6] -= 1
+                self.b.stats[7] += 1
+
+        def guarded(raw):
+            if self.a.active.mode == 5:
+                self.assertNotIn(raw[9], (H.TYPE_CAN_STATS, H.TYPE_CAN_FRAME))
+            return write(raw)
+
+        with patch.object(self.a, "write", guarded), patch.object(self.b, "can", unrelated_failure), \
+                self.assertRaisesRegex(R.CheckFailed, "bit_error"):
+            self.run_config()
+        self.assertEqual(self.a.active, self.a.initial)
+        self.assertEqual(self.b.active, self.b.initial)
 
     def test_m05_gets_no_can_queries_and_recovers_on_interruption(self):
         write = self.a.write

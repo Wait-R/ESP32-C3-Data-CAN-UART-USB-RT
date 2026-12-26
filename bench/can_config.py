@@ -9,16 +9,19 @@ def _quiet(rig, seconds=0.12):
     rig.check(rig.capture(seconds) == [([], []), ([], [])], "出现旧业务、重复帧或非预期回执")
 
 
+def _check_switch_counts(rig, side, start, end, name, changed):
+    counts = {k: v for k, v in H.can_stats_delta(start, end).named.items() if v}
+    rig.log.info("CAN 切换窗口", operation=name, side=side, before=start.named,
+                 after=end.named, counts=counts)
+    # Only a real controller switch may disturb the other endpoint.
+    allowed = {"format_error"} if changed else set()
+    rig.check(not counts.keys() - allowed, f"{side} 切换期间异常增量 {counts}")
+
+
 def check_transition(rig, before, name, changed):
     after = rig.counters()
     for side, start, end in zip("AB", before, after):
-        counts = {k: v for k, v in H.can_stats_delta(start, end).named.items() if v}
-        rig.log.info("CAN 切换窗口", operation=name, side=side, before=start.named,
-                     after=end.named, counts=counts)
-        # Never whitelist a specific historical number. Only a real controller
-        # switch may disturb the other endpoint. Verify stability separately.
-        allowed = {"format_error"} if changed else set()
-        rig.check(not counts.keys() - allowed, f"{side} 切换期间异常增量 {counts}")
+        _check_switch_counts(rig, side, start, end, name, changed)
     _quiet(rig)
     rig.compare_stats(after, [{}, {}])
 
@@ -110,6 +113,30 @@ def _probe(rig):
     rig.compare_stats(before, [dict(submitted=1, tx_ok=1, received=1)] * 2)
 
 
+def _m05_round_trip(rig, dst):
+    # Isolated two-node bus only. Never send type 33/35 to M05 (UART payload).
+    src = 1 - dst
+    sender = rig.ports[src]
+    original = rig.current[dst]
+    start = rig.counters()
+    rig.apply(dst, replace(original, mode=5))
+    before = sender.read_can_stats()
+    _check_switch_counts(rig, "AB"[src], start[src], before, f"{'AB'[dst]} M06→M05", True)
+    _quiet(rig)
+    rig.can_send(src, [H.CanFrame(0x330 + src, b"M05")], status=1)
+    after = sender.read_can_stats()
+    counts = {k: v for k, v in H.can_stats_delta(before, after).named.items() if v}
+    rig.log.info("M05 单次无 ACK 探针", sender="AB"[src], inactive="AB"[dst], counts=counts)
+    rig.check(counts == dict(submitted=1, tx_fail=1, ack_error=1),
+              f"M05 探针应仅发生一次无 ACK 发送失败，实际 {counts}")
+    # The sender's first switch and probe were checked separately. The
+    # inactive board's counts must still span the entire round trip.
+    start[src] = after
+    rig.apply(dst, original)
+    check_transition(rig, start, f"{'AB'[dst]} M06/M05/M06", True)
+    _probe(rig)
+
+
 def run_can_config(rig, cycles):
     rig.check(1 <= cycles <= 100, "配置测试轮数无效")
     for snap in rig.baseline:
@@ -132,12 +159,5 @@ def run_can_config(rig, cycles):
         rig.compare_stats(start, expected)
         switch(rig, i, listen=0)
         _probe(rig)
-        start = rig.counters()
-        original = rig.current[i]
-        # No type 35 request to M05. It would become UART payload.
-        rig.apply(i, replace(original, mode=5))
-        rig.log.info("M05 期间另一端统计", side="AB"[1-i], counts=rig.ports[1-i].read_can_stats().named)
-        rig.apply(i, original)
-        check_transition(rig, start, f"{'AB'[i]} M06/M05/M06", True)
-        _probe(rig)
+        _m05_round_trip(rig, i)
     rig.log.pass_("切换速率、只监听、M05 后恢复双向业务")
