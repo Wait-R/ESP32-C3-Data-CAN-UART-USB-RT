@@ -411,7 +411,7 @@ static void config(void)
     cmd(START, "\1", 1, 0);
     run(500);
     cmd(TEST, NULL, 0, 0);
-    assert(rd32(A.data + 23) > 0);
+    assert(A.n == 19 + 44 && rd32(A.data + 23) > 0);
     cmd(STOP, NULL, 0, 0);
     leave();
     cmd(ENTER, key, 16, 2);
@@ -956,6 +956,55 @@ static void management_guard(void)
     assert(B.n == len && !memcmp(B.data, host, len));
     puts("PASS management marker after exit, transparent lookalike, stale MAC and generation rejected");
 }
+static void management_status(void)
+{
+    fresh_pair();
+    join();
+    enter();
+    cmd(RADIO_STATUS, NULL, 0, 0);
+    assert(A.n == 19 + 8 && rd16(A.data + 12) == 9);
+    assert((A.data[17] & 1) && (A.data[21] & 1));
+
+    // Lose only the peer's reply. Wait for the RPC timeout and check fallback framing.
+    blackhole = RESPONSE;
+    A.n = 0;
+    unsigned n = management_frame(host, RADIO_STATUS, 77, NULL, 0);
+    c3_input(C3_USB, host, n, now);
+    run(900);
+    assert(g.req_n && !A.n);
+    run(160);
+    assert(!g.req_n && A.n == 19 + 4 && A.data[9] == (RADIO_STATUS | 128));
+    assert(rd16(A.data + 10) == 77 && rd16(A.data + 12) == 5 && !A.data[14]);
+    assert((A.data[17] & 1) && rd32(A.data + 19) == checksum(A.data + 8, 11));
+    blackhole = 0;
+    leave();
+
+    // A framed USB port must accept ENTER before a session exists, even when locked.
+    fresh_pair();
+    C3Config c = cfg_now;
+    c.mode = 6;
+    assert(save_config(&c));
+    boot(0);
+    enter();
+    cmd(PASSWORD, "abc", 3, 0);
+    leave();
+    uint8_t pass[19];
+    memcpy(pass, key, 16);
+    memcpy(pass + 16, "abc", 3);
+    pass[0] ^= 1;
+    n = management_frame(host, ENTER, 78, pass, sizeof pass);
+    c3_input(C3_USB, host, n, now);
+    run(160);
+    assert(!g.host && !A.n);
+    cmd(ENTER, key, 16, 2);
+    assert(!g.host && A.n == 19);
+    pass[0] ^= 1;
+    cmd(ENTER, pass, sizeof pass, 0);
+    cmd(RADIO_STATUS, NULL, 0, 0);
+    assert(g.host && A.n == 19 + 4 && rd16(A.data + 12) == 5 && !(A.data[17] & 1));
+    leave();
+    puts("PASS framed USB marker and password, local, paired and timed-out RADIO_STATUS lengths");
+}
 static void staggered_pairing(void)
 {
     for (unsigned first = 0; first < 2; first++) {
@@ -1313,6 +1362,7 @@ int main(int argc, char **argv)
     staggered_pairing();
     standalone();
     management_guard();
+    management_status();
     thermal_reboot();
     thermal_storage();
     choices();
