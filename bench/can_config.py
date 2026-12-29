@@ -141,7 +141,7 @@ def run_can_config(rig, cycles):
     rig.check(1 <= cycles <= 100, "配置测试轮数无效")
     for snap in rig.baseline:
         rig.check(snap.fw_version >= (2, 2, 1) and snap.cfg.can == 500000 and not snap.cfg.listen,
-                  "can-config 要求两端 2.2.1 或更新的 2.2.x、M06 500 kbit/s 正常收发")
+                  "can-config 要求两端 2.2.2 或更新的 2.2.x、M06 500 kbit/s 正常收发")
     _ordinary(rig, cycles)
     for dst in (0, 1):
         _isolation(rig, dst)

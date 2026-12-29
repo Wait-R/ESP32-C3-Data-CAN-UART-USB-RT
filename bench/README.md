@@ -21,15 +21,15 @@
 | `start.cmd selftest` | 仅加载 Python 标准库及本目录代码，无需板卡 |
 | `start.cmd list` | 枚举原生 USB，不打开 COM 口 |
 | `start.cmd check` | 进入配置，读取两端身份、基线及温度。另读历史诊断首页。会暂停业务和清缓存，不保存参数 |
-| `start.cmd can-config` | 两端 2.2.1、M06 500K 正常收发，三线 CAN，普通操作零增量、暂停期间隔离和恢复首帧 |
+| `start.cmd can-config` | 两端 2.2.2、M06 500K 正常收发，三线 CAN，普通操作零增量、暂停期间隔离和恢复首帧 |
 | `start.cmd can`、`uart`、`radio` | 按下方接线逐项运行，勿直接连跑 |
 | `start.cmd can-load`、`uart-load`、`radio-load` | 沿用对应接线，默认每轮 10 秒，可指定 1～600 秒；`can-load` 可选 `--precise-host`（Windows 全时隙忙等并提升优先级，不放宽 5 ms 判据）。速率与失败判据见[分项步骤](WINDOWS.md) |
 
 Windows 入口将检查和测试结果保存在 `bench/reports/`。每次执行前核对 MAC，脚本只会尝试恢复本次开始时的配置。下文保留用于开发调试的底层命令。
 
-两端固件及桌面端均使用 **2.2.1**。使用 Python 3.10 或更高版本。只运行软件测试不需要 pySerial、设备或管理员权限。以下命令均从仓库根目录执行。
+两端固件及桌面端均使用 **2.2.2**。使用 Python 3.10 或更高版本。只运行软件测试不需要 pySerial、设备或管理员权限。以下命令均从仓库根目录执行。
 
-## 2.2.1 配置专项
+## 2.2 配置专项
 
 旧台架在两端改速之后才读取统计，会漏掉参数切换本身引起的错误。现在 `can`、`can-load`、`can-config` 分开核对配置切换、业务及结束恢复。运行 `./bench/start.cmd can-config`，接线和停止条件见 [Windows 第 4 节](WINDOWS.md#4-第一轮-m06-双板-can)。脚本方式沿用完整 MAC 和新报告路径，可传 `--cycles 10`。请勿与现场总线混用。
 
