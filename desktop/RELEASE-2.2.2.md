@@ -8,6 +8,8 @@
 
 本地发布目录由 `./build-local.ps1 -Task Release` 从干净的 `main` 构建生成；其 `构建一致性.json` 记录构建提交号、工作区状态、ESP-IDF 版本、编译器摘要和镜像摘要。具体提交、文件大小与 SHA-256 以 Release 附件、`SHA256SUMS.txt` 和 `构建一致性.json` 为准；不要将 GitHub 自动生成的 “Source code” 压缩包当作固件包。
 
+2026-12-29 实际发布记录：源码提交 `0ba74db6548ad9bcb574921a8a31f55b65d15e6ebfd5b72967587b363109cb03`（`main`，`gitDirty=false`），打包时间 `2026-12-29T17:34:28+08:00`，本地目录 `dist/C3Link-2.2.2-20261229-173225`；GitHub Release 已于 `2026-12-29T09:45:40Z` 正式发布并设为 latest，11 个资产的名称、大小和 `sha256:` digest 均经 API 逐项复核。应用镜像 `c3link.bin` 为 812,912 字节、SHA-256 `9eebf23e0f4dc77be7b44c63b2342ba29fe83108f869981fe76e8b8f25d935bc`；四个主要交付包：`C3Link_Firmware_2.2.2.zip` 566,923 字节 `add043ab216cfa7f7d323b8cb29063fe815d632815f2d61d33f2d6892b7dd8e8`；`C3Link_2.2.2.zip` 9,170,442 字节 `ca3be7ce065c38d816bd5b1c64329da348900a6b784d5e986dc8fa23035baf70`；`C3Link_2.2.2_x64-offline-setup.exe` 309,134,636 字节 `34d61f8bca8c2f22221bd8c968fdc7f4392817935d3a12b2e299cda0d0e94217`；`C3Link_2.2.2_x64-WebView2.zip` 459,619,094 字节 `21bf5fd12c770b9938b630acf7a4c888ca3ecee561cb3473de1345050e34b06f`。
+
 ## 升级与兼容性
 
 - **标准 2.2.1、2.2.0（含 2026-12-22 CAN 配置会话修订）或 2.1.0 → 2.2.2**：确认两块板分区相同后，可分别只写应用分区 `0x10000`（`python -m esptool --chip esp32c3 --port COM10 write-flash 0x10000 c3link.bin`）。引导程序、分区表、原设置、绑定、配对和长期历史记录保留。
